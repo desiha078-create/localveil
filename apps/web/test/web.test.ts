@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import {
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
+import { signLicense, type LicenseTier } from '@localveil/license';
 import { parseXlsx } from '@localveil/parsers';
 
 import { startWorkbenchServer } from '../src/index.js';
@@ -18,6 +22,32 @@ function makeDataDirectory(t: TestContext): string {
   const directory = mkdtempSync(join(tmpdir(), 'localveil-web-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
+}
+
+function issueTestLicense(tier: LicenseTier): {
+  licenseKey: string;
+  licensePublicKeyPem: string;
+} {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const privateKeyPem = privateKey
+    .export({ type: 'pkcs8', format: 'pem' })
+    .toString();
+  const publicKeyPem = publicKey
+    .export({ type: 'spki', format: 'pem' })
+    .toString();
+  const licenseKey = signLicense(
+    {
+      licenseId: `web-${tier}-license`,
+      tier,
+      holder: 'LocalVeil Web Tests',
+      seats: 1,
+      issuedAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: null,
+      features: [],
+    },
+    privateKeyPem,
+  );
+  return { licenseKey, licensePublicKeyPem: publicKeyPem };
 }
 
 async function postJson(
@@ -30,6 +60,67 @@ async function postJson(
     body: JSON.stringify(body),
   });
   return { response, data: await response.json() };
+}
+
+async function startMockModel(
+  t: TestContext,
+  responseContent: string,
+): Promise<{
+  endpoint: string;
+  capture: { count: number; bodies: string[] };
+}> {
+  const capture = { count: 0, bodies: [] as string[] };
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    request.on('end', () => {
+      capture.count += 1;
+      capture.bodies.push(Buffer.concat(chunks).toString('utf8'));
+      response.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      response.end(
+        JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: responseContent },
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error): void => reject(error);
+    server.once('error', onError);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', onError);
+      resolve();
+    });
+  });
+  t.after(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        });
+        server.closeAllConnections();
+      }),
+  );
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== 'string');
+  return {
+    endpoint: `http://127.0.0.1:${(address as AddressInfo).port}/v1`,
+    capture,
+  };
 }
 
 test('workbench binds only to 127.0.0.1 and serves the offline single-page UI', async (t) => {
@@ -58,16 +149,24 @@ test('workbench binds only to 127.0.0.1 and serves the offline single-page UI', 
     '财务',
     '脱敏区',
     '还原区',
+    'AI 问询',
     '审计面板',
     '校验哈希链完整性',
+    'askBtn',
     'type="file"',
     'redactDownload',
     'restoreDownload',
   ]) {
     assert.ok(html.includes(marker), `workbench HTML missing ${marker}`);
   }
-  // The page must remain fully self-contained/offline.
-  assert.equal(/https?:\/\//.test(html), false);
+  // The page must remain fully self-contained/offline. The only literal URL
+  // allowed is the loopback model endpoint shown as a default form value.
+  for (const match of html.matchAll(/https?:\/\/[^\s"'<>]+/g)) {
+    assert.match(match[0], /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/);
+  }
+  assert.equal(/<script[^>]+\bsrc=/i.test(html), false);
+  assert.equal(/<link[^>]+\bhref=/i.test(html), false);
+  assert.equal(/<img[^>]+\bsrc=/i.test(html), false);
 
   const healthResponse = await fetch(`${server.url}/api/health`);
   assert.equal(healthResponse.status, 200);
@@ -81,7 +180,13 @@ test('workbench binds only to 127.0.0.1 and serves the offline single-page UI', 
 
 test('redact, rehydrate and audit HTTP APIs persist a case and detect an audit-chain break', async (t) => {
   const dataDir = makeDataDirectory(t);
-  const server = await startWorkbenchServer({ port: 0, dataDir });
+  const license = issueTestLicense('team');
+  const server = await startWorkbenchServer({
+    port: 0,
+    dataDir,
+    licenseKey: license.licenseKey,
+    licensePublicKeyPem: license.licensePublicKeyPem,
+  });
   t.after(() => server.close());
   const caseId = 'web-text-case';
   const rawText =
@@ -164,6 +269,18 @@ test('redact, rehydrate and audit HTTP APIs persist a case and detect an audit-c
     entryCount: 2,
   });
 
+  const reportResponse = await fetch(
+    `${server.url}/api/audit/report?case=${caseId}&format=json`,
+  );
+  assert.equal(reportResponse.status, 200);
+  const report = (await reportResponse.json()) as any;
+  assert.equal(report.scope, 'case');
+  assert.equal(report.totals.totalChecks, 2);
+  assert.equal(report.totals.highRiskBlocks, 0);
+  assert.equal(report.chain.intact, true);
+  assert.equal(report.timeRange.from !== null, true);
+  assert.equal(JSON.stringify(report).includes(rawText), false);
+
   // Tamper with the second audit record on disk. The next API request must
   // reload the JSONL and report the exact broken sequence.
   const logPath = join(dataDir, 'audit.jsonl');
@@ -190,7 +307,13 @@ test('redact, rehydrate and audit HTTP APIs persist a case and detect an audit-c
 
 test('finance XLSX API scales and restores amounts across separate requests', async (t) => {
   const dataDir = makeDataDirectory(t);
-  const server = await startWorkbenchServer({ port: 0, dataDir });
+  const license = issueTestLicense('team');
+  const server = await startWorkbenchServer({
+    port: 0,
+    dataDir,
+    licenseKey: license.licenseKey,
+    licensePublicKeyPem: license.licensePublicKeyPem,
+  });
   t.after(() => server.close());
   const caseId = 'web-xlsx-case';
   const original = await buildWebXlsxFixture();
@@ -255,4 +378,51 @@ test('finance XLSX API scales and restores amounts across separate requests', as
   const audit = (await auditResponse.json()) as any;
   assert.equal(audit.entries.length, 2);
   assert.equal(audit.verification.intact, true);
+});
+
+test('POST /api/ask gates before the model call and returns a rehydrated answer', async (t) => {
+  const dataDir = makeDataDirectory(t);
+  const server = await startWorkbenchServer({ port: 0, dataDir });
+  t.after(() => server.close());
+  const mock = await startMockModel(
+    t,
+    '审查完成：[NET_ADDR_1] / [SECRET_1] / [NET_ADDR_2]',
+  );
+  const rawText =
+    '客户 alice@example.com 的密钥是 sk-live-web-ask-1234567890，来源 10.2.3.4。\n';
+
+  const asked = await postJson(`${server.url}/api/ask`, {
+    fileName: 'ask.txt',
+    text: rawText,
+    pack: 'dev',
+    caseId: 'web-ask-case',
+    prompt: '请审查风险',
+    endpoint: mock.endpoint,
+    model: 'qwen2.5',
+  });
+  assert.equal(asked.response.status, 200);
+  const data = asked.data;
+  assert.equal(data.status, 'answered');
+  assert.equal(data.gatePassed, true);
+  assert.equal(data.pack, 'dev');
+  assert.equal(data.kind, 'text');
+  assert.equal(
+    data.answer,
+    '审查完成：alice@example.com / sk-live-web-ask-1234567890 / 10.2.3.4',
+  );
+  assert.equal(data.httpStatus, 200);
+  assert.equal(data.auditEntry.gatePassed, true);
+  assert.equal(mock.capture.count, 1);
+  const requestBody = mock.capture.bodies[0];
+  assert.ok(requestBody);
+  for (const sensitive of [
+    'alice@example.com',
+    'sk-live-web-ask-1234567890',
+    '10.2.3.4',
+  ]) {
+    assert.equal(requestBody.includes(sensitive), false);
+  }
+  assert.ok(requestBody.includes('[NET_ADDR_1]'));
+  assert.ok(requestBody.includes('[SECRET_1]'));
+  assert.ok(requestBody.includes('[NET_ADDR_2]'));
 });

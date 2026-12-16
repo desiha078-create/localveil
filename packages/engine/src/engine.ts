@@ -5,6 +5,7 @@ import {
   DEFAULT_DATA_DIRECTORY,
   EncryptedFileVaultStore,
   FinancialNumericScaler,
+  GateBlockedError,
   HashChainAuditLogger,
   InMemoryVaultStore,
   ZeroLeakInvariantGate,
@@ -20,8 +21,19 @@ import {
   type EntityCounts,
   type FinanceScaleProfile,
   type GateVerdict,
+  type InvariantGate,
+  type PolicyPack,
   type RedactionMatch,
+  type VaultStore,
 } from '@localveil/core';
+import {
+  LICENSE_FEATURES,
+  checkFeatureEntitlement,
+  type LicenseFeature,
+  type LicensePayload,
+  type LicenseTier,
+} from '@localveil/license';
+import { askOpenAiCompatible } from '@localveil/llm-bridge';
 import {
   flattenXlsxText,
   parseDocx,
@@ -42,11 +54,18 @@ import {
   verifyXlsxFinanceConservation,
   type FinanceConservationReport,
 } from './conservation.js';
+import { LicenseRequiredError } from './errors.js';
+import { resolveLicense } from './license-runtime.js';
 import {
   buildPolicyPack,
   normalizeStringList,
   type PackName,
 } from './packs.js';
+import {
+  loadLocalVeilPolicy,
+  withPolicyGate,
+  type LocalVeilPolicy,
+} from './policy.js';
 
 const FINANCE_HEADER_ROW = 1;
 const FINANCE_DATA_START_ROW = 2;
@@ -62,6 +81,16 @@ export interface LocalVeilEngineOptions {
   passphrase?: string;
   /** Override the audit JSONL path; defaults to `<dataDir>/audit.jsonl`. */
   auditLogPath?: string;
+  /**
+   * Offline Ed25519 license. When omitted, the engine also checks
+   * LOCALVEIL_LICENSE_KEY and <dataDir>/license.key before falling back to the
+   * community tier.
+   */
+  licenseKey?: string;
+  /** Override the trust-anchor public key (tests / private deployments). */
+  licensePublicKeyPem?: string;
+  /** Optional path to localveil.policy.json (or LOCALVEIL_POLICY_PATH). */
+  policyPath?: string;
 }
 
 export interface RedactDocumentOptions {
@@ -119,18 +148,50 @@ export interface RehydrateDocumentResult {
 export interface PipeTextOptions {
   text: string;
   pack: PackName;
-  caseId: string;
+  /** When omitted, an in-memory anonymous case is used for this call. */
+  caseId?: string;
   partyNames?: string | readonly string[];
 }
 
 export interface PipeTextResult {
   caseId: string;
+  pack: PackName;
   safeText: string;
   gatePassed: boolean;
   gateVerdict: GateVerdict;
   entityCounts: EntityCounts;
   auditEntry: AuditLogEntry;
 }
+
+export interface AskDocumentOptions {
+  fileName: string;
+  input: Uint8Array;
+  pack: PackName;
+  caseId: string;
+  prompt: string;
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+  partyNames?: string | readonly string[];
+  timeoutMs?: number;
+}
+
+export interface AskDocumentResult {
+  gatePassed: boolean;
+  answer: string | null;
+  rawAnswer: string | null;
+  safeText: string | null;
+  gateVerdict: GateVerdict;
+  entityCounts: EntityCounts;
+  auditEntry: AuditLogEntry;
+  caseId: string;
+  pack: PackName;
+  kind: DocumentKind;
+  fileName: string;
+  httpStatus: number | null;
+}
+
+export type AuditReportFormat = 'markdown' | 'json';
 
 export interface EphemeralPipeResult {
   caseId: string;
@@ -240,16 +301,57 @@ function cloneResolvedColumns(
 export class LocalVeilEngine {
   readonly dataDir: string;
   readonly auditLogPath: string;
+  readonly tier: LicenseTier;
+  readonly license: LicensePayload | null;
+  readonly entitlements: readonly LicenseFeature[];
+  readonly policy: LocalVeilPolicy | null;
+  readonly policyPath: string | null;
   private readonly audit: HashChainAuditLogger;
   private readonly vaultOptions: EncryptedFileVaultStoreOptions;
   private cachedVault: EncryptedFileVaultStore | undefined;
+  private cachedMemoryVault: InMemoryVaultStore | undefined;
 
   constructor(options: LocalVeilEngineOptions = {}) {
     this.dataDir = resolve(options.dataDir ?? DEFAULT_DATA_DIRECTORY);
     this.auditLogPath = resolve(
       options.auditLogPath ?? join(this.dataDir, 'audit.jsonl'),
     );
-    this.audit = new HashChainAuditLogger({ filePath: this.auditLogPath });
+    const resolvedLicense = resolveLicense({
+      dataDir: this.dataDir,
+      licenseKey: options.licenseKey,
+      licensePublicKeyPem: options.licensePublicKeyPem,
+    });
+    this.tier = resolvedLicense.tier;
+    this.license = resolvedLicense.payload;
+    this.entitlements = resolvedLicense.features;
+
+    const loadedPolicy = loadLocalVeilPolicy(options.policyPath);
+    this.policy = loadedPolicy.policy;
+    this.policyPath = loadedPolicy.path;
+    if (
+      this.policy !== null &&
+      !this.hasFeature(LICENSE_FEATURES.POLICY_LOCK)
+    ) {
+      throw new LicenseRequiredError(
+        LICENSE_FEATURES.POLICY_LOCK,
+        this.tier,
+        'enforcing localveil.policy.json',
+      );
+    }
+
+    const persistentState = this.hasFeature(
+      LICENSE_FEATURES.PERSISTENT_VAULT,
+    );
+    this.audit = persistentState
+      ? new HashChainAuditLogger({ filePath: this.auditLogPath })
+      : new HashChainAuditLogger();
+    if (this.policy?.requireAudit === true && !persistentState) {
+      throw new LicenseRequiredError(
+        LICENSE_FEATURES.PERSISTENT_VAULT,
+        this.tier,
+        'required persistent audit',
+      );
+    }
 
     const vaultOptions: EncryptedFileVaultStoreOptions = {
       directory: this.dataDir,
@@ -263,15 +365,67 @@ export class LocalVeilEngine {
     this.vaultOptions = vaultOptions;
   }
 
-  /**
-   * The persistent vault is created lazily so read-only audit operations do
-   * not generate master.key or any vault files.
-   */
-  get vault(): EncryptedFileVaultStore {
+  hasFeature(feature: LicenseFeature): boolean {
+    return checkFeatureEntitlement(this.tier, feature);
+  }
+
+  private requireFeature(feature: LicenseFeature, operation?: string): void {
+    if (!this.hasFeature(feature)) {
+      throw new LicenseRequiredError(feature, this.tier, operation);
+    }
+  }
+
+  private effectivePackName(requested: PackName): PackName {
+    return this.policy?.lockedPack ?? requested;
+  }
+
+  private effectiveTerms(
+    requested: string | readonly string[] | undefined,
+  ): string[] {
+    return normalizeStringList([
+      ...(this.policy?.customTerms ?? []),
+      ...normalizeStringList(requested),
+    ]);
+  }
+
+  private resolvePolicyPack(
+    requested: PackName,
+    terms: string | readonly string[] | undefined,
+  ): { packName: PackName; pack: PolicyPack } {
+    const packName = this.effectivePackName(requested);
+    return {
+      packName,
+      pack: buildPolicyPack(packName, this.effectiveTerms(terms)),
+    };
+  }
+
+  private createGate(): InvariantGate {
+    return withPolicyGate(new ZeroLeakInvariantGate(), this.policy);
+  }
+
+  private getPersistentVault(): EncryptedFileVaultStore {
     if (this.cachedVault === undefined) {
       this.cachedVault = new EncryptedFileVaultStore(this.vaultOptions);
     }
     return this.cachedVault;
+  }
+
+  private getMemoryVault(): InMemoryVaultStore {
+    if (this.cachedMemoryVault === undefined) {
+      this.cachedMemoryVault = new InMemoryVaultStore();
+    }
+    return this.cachedMemoryVault;
+  }
+
+  /**
+   * Pro/team runs use the persistent encrypted vault; community runs keep a
+   * single-session in-memory vault. Both are created lazily so read-only audit
+   * operations do not generate master.key or any vault files.
+   */
+  get vault(): VaultStore {
+    return this.hasFeature(LICENSE_FEATURES.PERSISTENT_VAULT)
+      ? this.getPersistentVault()
+      : this.getMemoryVault();
   }
 
   getAuditEntries(): AuditLogEntry[] {
@@ -282,23 +436,60 @@ export class LocalVeilEngine {
     return this.audit.verifyChain();
   }
 
-  exportAuditReport(caseId: string): string {
-    assertNonEmptyString(caseId, 'caseId');
-    return this.audit.exportComplianceReport(caseId);
+  /**
+   * Team-only compliance report export. Omit caseId for the chain-wide report;
+   * pass a caseId for a case-scoped report.
+   */
+  exportAuditReport(
+    caseId?: string | null,
+    format: AuditReportFormat = 'markdown',
+  ): string {
+    this.requireFeature(LICENSE_FEATURES.AUDIT_REPORT, 'compliance report export');
+    if (caseId !== undefined && caseId !== null) {
+      assertNonEmptyString(caseId, 'caseId');
+    }
+    return format === 'json'
+      ? this.audit.exportComplianceJson(caseId)
+      : this.audit.exportComplianceReport(caseId);
+  }
+
+  exportAuditReportJson(caseId?: string | null): string {
+    return this.exportAuditReport(caseId, 'json');
   }
 
   async redactDocument(
     options: RedactDocumentOptions,
   ): Promise<RedactDocumentResult> {
-    const { fileName, pack: packName, caseId } = options;
+    const { fileName, pack: requestedPack, caseId } = options;
     assertNonEmptyString(caseId, 'caseId');
     assertNonEmptyString(fileName, 'fileName');
     const input = Buffer.from(options.input);
     const kind = detectDocumentKind(fileName);
-    const pack = buildPolicyPack(packName, options.partyNames);
-    const vault = this.vault;
-    const gate = new ZeroLeakInvariantGate();
     const amountColumnSelectors = normalizeStringList(options.amountColumns);
+    this.requireFeature(LICENSE_FEATURES.TEXT_REDACT, 'document redaction');
+    this.requireFeature(LICENSE_FEATURES.GATE, 'outbound gate verification');
+    if (kind === 'docx') {
+      this.requireFeature(LICENSE_FEATURES.DOCX, 'DOCX redaction');
+    } else if (kind === 'xlsx') {
+      this.requireFeature(LICENSE_FEATURES.XLSX, 'XLSX redaction');
+    }
+    const resolvedPack = this.resolvePolicyPack(
+      requestedPack,
+      options.partyNames,
+    );
+    const { packName, pack } = resolvedPack;
+    if (
+      kind === 'xlsx' &&
+      packName === 'finance' &&
+      amountColumnSelectors.length > 0
+    ) {
+      this.requireFeature(
+        LICENSE_FEATURES.FINANCE_SCALING,
+        'finance-fidelity scaling',
+      );
+    }
+    const vault = this.vault;
+    const gate = this.createGate();
 
     let safeText = '';
     let gateVerdict: GateVerdict = { passed: false, violations: [] };
@@ -326,8 +517,9 @@ export class LocalVeilEngine {
     } else {
       let redacted: XlsxRedactionResult;
       if (packName === 'finance' && amountColumnSelectors.length > 0) {
+        const persistentVault = this.getPersistentVault();
         const originalWorkbook = await parseXlsx(input);
-        const existingProfile = vault.getFinanceProfile(caseId);
+        const existingProfile = persistentVault.getFinanceProfile(caseId);
         const scaler = new FinancialNumericScaler();
         const context = existingProfile?.context ?? scaler.createContext(2);
         const amountOptions: XlsxAmountOptions = {
@@ -337,7 +529,13 @@ export class LocalVeilEngine {
           headerRow: FINANCE_HEADER_ROW,
           dataStartRow: FINANCE_DATA_START_ROW,
         };
-        redacted = await redactXlsx(input, pack, vault, caseId, amountOptions);
+        redacted = await redactXlsx(
+          input,
+          pack,
+          persistentVault,
+          caseId,
+          amountOptions,
+        );
 
         if (
           Object.values(redacted.amountColumnsBySheet).some(
@@ -370,7 +568,7 @@ export class LocalVeilEngine {
     const inputSha256 = sha256Hex(input);
     let savedFinanceProfile: FinanceScaleProfile | undefined;
     if (gateVerdict.passed && candidateFinanceProfile !== undefined) {
-      vault.setFinanceProfile(caseId, candidateFinanceProfile);
+      this.getPersistentVault().setFinanceProfile(caseId, candidateFinanceProfile);
       savedFinanceProfile = candidateFinanceProfile;
     }
     const outputSha256 =
@@ -409,11 +607,24 @@ export class LocalVeilEngine {
   async rehydrateDocument(
     options: RehydrateDocumentOptions,
   ): Promise<RehydrateDocumentResult> {
-    const { fileName, pack: packName, caseId } = options;
+    const { fileName, pack: requestedPack, caseId } = options;
     assertNonEmptyString(caseId, 'caseId');
     assertNonEmptyString(fileName, 'fileName');
     const input = Buffer.from(options.input);
     const kind = detectDocumentKind(fileName);
+    const packName = this.effectivePackName(requestedPack);
+    this.requireFeature(LICENSE_FEATURES.TEXT_REDACT, 'document rehydration');
+    if (kind === 'docx') {
+      this.requireFeature(LICENSE_FEATURES.DOCX, 'DOCX rehydration');
+    } else if (kind === 'xlsx') {
+      this.requireFeature(LICENSE_FEATURES.XLSX, 'XLSX rehydration');
+    }
+    if (kind === 'xlsx' && packName === 'finance') {
+      this.requireFeature(
+        LICENSE_FEATURES.FINANCE_SCALING,
+        'finance-fidelity XLSX rehydration',
+      );
+    }
     const vault = this.vault;
 
     let checksPassed = true;
@@ -440,8 +651,10 @@ export class LocalVeilEngine {
     } else {
       const inputWorkbook = await parseXlsx(input);
       entityCounts = countPlaceholders(flattenXlsxText(inputWorkbook));
-      const profile =
-        packName === 'finance' ? vault.getFinanceProfile(caseId) : undefined;
+      const persistentVault =
+        packName === 'finance' ? this.getPersistentVault() : undefined;
+      const profile = persistentVault?.getFinanceProfile(caseId);
+      const xlsxVault: VaultStore = persistentVault ?? vault;
       const hasResolvedColumns =
         profile !== undefined &&
         Object.values(profile.resolvedColumnsBySheet).some(
@@ -458,7 +671,12 @@ export class LocalVeilEngine {
           scaler,
           context: profile.context,
         };
-        restored = await rehydrateXlsx(input, vault, caseId, amountOptions);
+        restored = await rehydrateXlsx(
+          input,
+          xlsxVault,
+          caseId,
+          amountOptions,
+        );
         conservation = verifyXlsxFinanceConservation(
           inputWorkbook,
           restored.workbook,
@@ -467,7 +685,7 @@ export class LocalVeilEngine {
         );
         checksPassed = conservation.valid;
       } else {
-        restored = await rehydrateXlsx(input, vault, caseId);
+        restored = await rehydrateXlsx(input, xlsxVault, caseId);
       }
       preview = flattenXlsxText(restored.workbook);
       unresolvedPlaceholders = restored.unresolvedPlaceholders;
@@ -506,22 +724,120 @@ export class LocalVeilEngine {
   }
 
   /**
-   * Persistent stdin-pipe path. Mappings and the audit entry are retained for
-   * a caller-supplied caseId, so a later rehydrate can resolve the output.
+   * Parses a file, builds the policy-controlled pack, and runs the AI bridge.
+   * The bridge calls executeSafePipeline; the HTTP request is only reachable
+   * through its dispatch callback, which the zero-leak gate must approve.
+   */
+  async askDocument(options: AskDocumentOptions): Promise<AskDocumentResult> {
+    const { fileName, pack: requestedPack, caseId } = options;
+    assertNonEmptyString(caseId, 'caseId');
+    assertNonEmptyString(fileName, 'fileName');
+    assertNonEmptyString(options.prompt, 'prompt');
+    assertNonEmptyString(options.endpoint, 'endpoint');
+    assertNonEmptyString(options.model, 'model');
+    const input = Buffer.from(options.input);
+    const kind = detectDocumentKind(fileName);
+    this.requireFeature(LICENSE_FEATURES.TEXT_REDACT, 'AI document review');
+    this.requireFeature(LICENSE_FEATURES.GATE, 'outbound gate verification');
+    if (kind === 'docx') {
+      this.requireFeature(LICENSE_FEATURES.DOCX, 'DOCX AI review');
+    } else if (kind === 'xlsx') {
+      this.requireFeature(LICENSE_FEATURES.XLSX, 'XLSX AI review');
+    }
+    const { packName, pack } = this.resolvePolicyPack(
+      requestedPack,
+      options.partyNames,
+    );
+    const vault = this.vault;
+    const gate = this.createGate();
+
+    let documentText: string;
+    if (kind === 'text') {
+      documentText = parseText(input, { fileName }).text;
+    } else if (kind === 'docx') {
+      documentText = (await parseDocx(input)).text;
+    } else {
+      documentText = flattenXlsxText(await parseXlsx(input));
+    }
+
+    try {
+      const response = await askOpenAiCompatible({
+        endpoint: options.endpoint,
+        model: options.model,
+        prompt: options.prompt,
+        documentText,
+        caseId,
+        pack,
+        vault,
+        gate,
+        audit: this.audit,
+        ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
+        ...(options.timeoutMs !== undefined
+          ? { timeoutMs: options.timeoutMs }
+          : {}),
+      });
+      return {
+        gatePassed: true,
+        answer: response.answer,
+        rawAnswer: response.rawAnswer,
+        safeText: response.safeText,
+        gateVerdict: response.gateVerdict,
+        entityCounts: response.entityCounts,
+        auditEntry: response.auditEntry,
+        caseId,
+        pack: packName,
+        kind,
+        fileName,
+        httpStatus: response.httpStatus,
+      };
+    } catch (error) {
+      if (error instanceof GateBlockedError) {
+        return {
+          gatePassed: false,
+          answer: null,
+          rawAnswer: null,
+          safeText: null,
+          gateVerdict: error.verdict,
+          entityCounts: error.auditEntry.entityCounts,
+          auditEntry: error.auditEntry,
+          caseId,
+          pack: packName,
+          kind,
+          fileName,
+          httpStatus: null,
+        };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Stdin-pipe path. A caller-supplied caseId retains mappings and audit state
+   * for a later rehydrate when persistence is licensed; without a caseId the
+   * call uses an anonymous in-memory vault for that single operation.
    */
   async pipeText(options: PipeTextOptions): Promise<PipeTextResult> {
-    assertNonEmptyString(options.caseId, 'caseId');
     if (typeof options.text !== 'string') {
       throw new TypeError('text must be a string');
     }
-    const pack = buildPolicyPack(options.pack, options.partyNames);
-    const vault = this.vault;
-    const gate = new ZeroLeakInvariantGate();
-    const redacted = redactText(options.text, pack, vault, options.caseId);
+    if (options.caseId !== undefined) {
+      assertNonEmptyString(options.caseId, 'caseId');
+    }
+    this.requireFeature(LICENSE_FEATURES.TEXT_REDACT, 'pipe redaction');
+    this.requireFeature(LICENSE_FEATURES.GATE, 'outbound gate verification');
+    const anonymous = options.caseId === undefined;
+    const caseId = options.caseId ?? `pipe-${randomUUID()}`;
+    const { packName, pack } = this.resolvePolicyPack(
+      options.pack,
+      options.partyNames,
+    );
+    const vault = anonymous ? new InMemoryVaultStore() : this.vault;
+    const gate = this.createGate();
+    const redacted = redactText(options.text, pack, vault, caseId);
     const gateVerdict = gate.verifyOutbound(redacted.safeText, vault, pack);
     const entityCounts = countEntityMatches(redacted.matches);
     const auditEntry = this.audit.log({
-      caseId: options.caseId,
+      caseId,
       inputSha256: sha256Hex(options.text),
       outputSha256: gateVerdict.passed
         ? sha256Hex(redacted.safeText)
@@ -531,7 +847,8 @@ export class LocalVeilEngine {
     });
 
     return {
-      caseId: options.caseId,
+      caseId,
+      pack: packName,
       safeText: redacted.safeText,
       gatePassed: gateVerdict.passed,
       gateVerdict,
@@ -542,8 +859,9 @@ export class LocalVeilEngine {
 }
 
 /**
- * In-memory text redaction used by `veil pipe` when no caseId was supplied.
- * Nothing is written to disk and no audit entry is created.
+ * Low-level one-shot in-memory text redaction helper. It intentionally does
+ * not apply license or policy enforcement; product CLI/web paths route through
+ * LocalVeilEngine instead.
  */
 export function redactTextEphemerally(options: {
   text: string;

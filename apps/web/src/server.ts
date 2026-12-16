@@ -8,6 +8,8 @@ import type { AddressInfo } from 'node:net';
 import { basename } from 'node:path';
 
 import {
+  InvalidLicenseError,
+  LicenseRequiredError,
   LocalVeilEngine,
   isPackName,
   suggestOutputFileName,
@@ -26,6 +28,9 @@ export interface WorkbenchServerOptions {
   auditLogPath?: string;
   encryptionKey?: Uint8Array;
   passphrase?: string;
+  licenseKey?: string;
+  licensePublicKeyPem?: string;
+  policyPath?: string;
 }
 
 export interface WorkbenchServer {
@@ -153,6 +158,21 @@ function readListField(
   return undefined;
 }
 
+function readOptionalString(
+  source: Record<string, unknown>,
+  field: string,
+): string | undefined {
+  const value = source[field];
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new HttpError(400, `"${field}" must be a string`);
+  }
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
 function safeFileName(value: unknown, fallback: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     return fallback;
@@ -217,6 +237,15 @@ function createRequestHandler(
   if (options.passphrase !== undefined) {
     engineOptions.passphrase = options.passphrase;
   }
+  if (options.licenseKey !== undefined) {
+    engineOptions.licenseKey = options.licenseKey;
+  }
+  if (options.licensePublicKeyPem !== undefined) {
+    engineOptions.licensePublicKeyPem = options.licensePublicKeyPem;
+  }
+  if (options.policyPath !== undefined) {
+    engineOptions.policyPath = options.policyPath;
+  }
 
   const newEngine = (): LocalVeilEngine => new LocalVeilEngine(engineOptions);
 
@@ -227,7 +256,13 @@ function createRequestHandler(
         response.destroy();
         return;
       }
-      const status = error instanceof HttpError ? error.status : 500;
+      const status =
+        error instanceof HttpError
+          ? error.status
+          : error instanceof LicenseRequiredError ||
+              error instanceof InvalidLicenseError
+            ? 403
+            : 500;
       const message =
         error instanceof Error ? error.message : 'Internal server error';
       sendJson(response, status, { error: message });
@@ -308,6 +343,34 @@ async function handleRequest(
     return;
   }
 
+  if (pathname === '/api/audit/report') {
+    if (method !== 'GET') {
+      throw new HttpError(405, 'Method not allowed');
+    }
+    const caseFilter = url.searchParams.get('case');
+    const rawFormat = (url.searchParams.get('format') ?? 'markdown').toLowerCase();
+    if (rawFormat !== 'markdown' && rawFormat !== 'json') {
+      throw new HttpError(400, 'format must be markdown or json');
+    }
+    const format = rawFormat;
+    const engine = newEngine();
+    const report = engine.exportAuditReport(
+      caseFilter !== null && caseFilter.length > 0 ? caseFilter : null,
+      format,
+    );
+    if (format === 'json') {
+      sendJson(response, 200, JSON.parse(report) as unknown);
+    } else {
+      const body = Buffer.from(report, 'utf8');
+      response.statusCode = 200;
+      response.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      response.setHeader('Content-Length', body.length);
+      response.setHeader('Cache-Control', 'no-store');
+      response.end(body);
+    }
+    return;
+  }
+
   if (pathname === '/api/redact') {
     if (method !== 'POST') {
       throw new HttpError(405, 'Method not allowed');
@@ -341,7 +404,7 @@ async function handleRequest(
       status: gatePassed ? 'passed' : 'blocked',
       gatePassed,
       caseId,
-      pack,
+      pack: result.pack,
       kind: result.kind,
       fileName,
       outputFileName: suggestOutputFileName(fileName, 'redacted'),
@@ -389,7 +452,7 @@ async function handleRequest(
       status: checksPassed ? 'restored' : 'failed',
       checksPassed,
       caseId,
-      pack,
+      pack: result.pack,
       kind: result.kind,
       fileName,
       outputFileName: suggestOutputFileName(fileName, 'restored'),
@@ -402,6 +465,57 @@ async function handleRequest(
         checksPassed && result.buffer !== null
           ? result.buffer.toString('base64')
           : null,
+      auditEntry: result.auditEntry,
+    });
+    return;
+  }
+
+  if (pathname === '/api/ask') {
+    if (method !== 'POST') {
+      throw new HttpError(405, 'Method not allowed');
+    }
+    const body = await readJsonBody(request);
+    const pack = requireString(body, 'pack');
+    if (!isPackName(pack)) {
+      throw new HttpError(400, 'pack must be dev, legal or finance');
+    }
+    const caseId = requireString(body, 'caseId');
+    const prompt = requireString(body, 'prompt');
+    const endpoint = requireString(body, 'endpoint');
+    const model = requireString(body, 'model');
+    const apiKey = readOptionalString(body, 'apiKey');
+    const input = decodeRequestInput(body);
+    const fileName = requestFileName(
+      body,
+      typeof body.text === 'string' ? 'pasted.txt' : 'upload.bin',
+    );
+    const partyNames = readListField(body, ['partyNames', 'party']);
+
+    const engine = newEngine();
+    const result = await engine.askDocument({
+      fileName,
+      input,
+      pack,
+      caseId,
+      prompt,
+      endpoint,
+      model,
+      apiKey,
+      partyNames,
+    });
+
+    sendJson(response, 200, {
+      status: result.gatePassed ? 'answered' : 'blocked',
+      gatePassed: result.gatePassed,
+      caseId,
+      pack: result.pack,
+      kind: result.kind,
+      fileName,
+      answer: result.answer,
+      preview: result.safeText,
+      violations: result.gateVerdict.violations,
+      entityCounts: result.entityCounts,
+      httpStatus: result.httpStatus,
       auditEntry: result.auditEntry,
     });
     return;

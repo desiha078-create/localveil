@@ -111,6 +111,7 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
       gap: 16px;
       align-items: end;
     }
+    .ask-fields { margin-bottom: 12px; }
     .field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
     .label { font-size: 12.5px; font-weight: 700; color: #44546f; letter-spacing: 0.02em; }
     .label small { font-weight: 500; color: #8996ad; margin-left: 4px; font-size: 11px; }
@@ -478,6 +479,48 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
       </section>
     </div>
 
+    <section class="panel" aria-labelledby="askTitle">
+      <div class="panel-head">
+        <h2 id="askTitle">AI 问询</h2>
+        <span class="hint">gate → model → rehydrate</span>
+      </div>
+      <div class="settings ask-fields">
+        <label class="field" for="askPrompt">
+          <span class="label">提示词</span>
+          <input id="askPrompt" autocomplete="off" spellcheck="false" value="请审查以上内容的风险">
+        </label>
+        <label class="field" for="askEndpoint">
+          <span class="label">模型端点 <small>OpenAI-compatible</small></span>
+          <input id="askEndpoint" autocomplete="off" spellcheck="false" value="http://127.0.0.1:11434/v1">
+        </label>
+        <label class="field" for="askModel">
+          <span class="label">模型</span>
+          <input id="askModel" autocomplete="off" spellcheck="false" value="qwen2.5">
+        </label>
+        <label class="field" for="askApiKey">
+          <span class="label">API Key <small>可选，仅本次使用</small></span>
+          <input id="askApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="留空表示本地 Ollama">
+        </label>
+      </div>
+      <div class="actions">
+        <input type="file" id="askFile" accept=".log,.txt,.sql,.md,.docx,.xlsx" aria-label="上传用于 AI 问询的文件">
+        <span class="file-chip hidden" id="askFileChip"></span>
+      </div>
+      <textarea id="askText" spellcheck="false" aria-label="待 AI 问询文本" placeholder="上传文件或粘贴文本；先由本地门禁确认无敏感原文泄漏，再调用模型…"></textarea>
+      <div class="actions">
+        <button type="button" class="primary" id="askBtn">先门禁，再问 AI</button>
+      </div>
+      <div class="alert hidden" id="askError" role="alert"></div>
+      <div class="result hidden" id="askResult">
+        <div class="result-head">
+          <span class="status neutral" id="askStatus" role="status" aria-live="polite">PENDING</span>
+          <span class="meta" id="askMeta"></span>
+        </div>
+        <div class="violations hidden" id="askViolations"></div>
+        <pre class="preview" id="askPreview"></pre>
+      </div>
+    </section>
+
     <section class="panel" aria-labelledby="auditTitle">
       <div class="panel-head">
         <h2 id="auditTitle">审计面板</h2>
@@ -522,6 +565,7 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         pack: 'dev',
         redactFile: null,
         restoreFile: null,
+        askFile: null,
         redactDownload: null,
         restoreDownload: null
       };
@@ -562,6 +606,20 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
       var auditError = $('auditError');
       var auditRefresh = $('auditRefresh');
       var auditVerify = $('auditVerify');
+      var askText = $('askText');
+      var askFileInput = $('askFile');
+      var askFileChip = $('askFileChip');
+      var askPrompt = $('askPrompt');
+      var askEndpoint = $('askEndpoint');
+      var askModel = $('askModel');
+      var askApiKey = $('askApiKey');
+      var askBtn = $('askBtn');
+      var askError = $('askError');
+      var askResult = $('askResult');
+      var askStatus = $('askStatus');
+      var askMeta = $('askMeta');
+      var askViolations = $('askViolations');
+      var askPreview = $('askPreview');
 
       function saveSettings() {
         try {
@@ -804,6 +862,14 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         clearError(restoreError);
       }
 
+      function selectAskFile(file) {
+        state.askFile = file;
+        askText.value = '';
+        askFileChip.textContent = file.name;
+        askFileChip.classList.remove('hidden');
+        clearError(askError);
+      }
+
       function resetRedactResult() {
         state.redactDownload = null;
         redactDownload.disabled = true;
@@ -822,6 +888,14 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         restorePreview.textContent = '';
         restoreDetails.textContent = '';
         restoreMeta.textContent = '';
+      }
+
+      function resetAskResult() {
+        askResult.classList.add('hidden');
+        askPreview.textContent = '';
+        askViolations.textContent = '';
+        askViolations.classList.add('hidden');
+        askMeta.textContent = '';
       }
 
       function renderRedaction(data) {
@@ -981,6 +1055,89 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         }
       }
 
+      function renderAsk(data) {
+        var passed = Boolean(data && data.gatePassed && data.answer !== null);
+        setStatus(askStatus, passed ? 'COMPLETED' : 'BLOCKED', passed ? 'passed' : 'blocked');
+        askMeta.textContent =
+          data.fileName + ' · ' + data.kind + ' · ' + data.pack +
+          (data.httpStatus ? ' · HTTP ' + data.httpStatus : '');
+        askViolations.textContent = '';
+        if (data.violations && data.violations.length > 0) {
+          var title = document.createElement('strong');
+          title.textContent = '门禁拦截摘要（敏感内容已掩码，未调用模型）';
+          askViolations.appendChild(title);
+          var list = document.createElement('ul');
+          data.violations.forEach(function (violation) {
+            var item = document.createElement('li');
+            item.textContent = '[' + violation.code + '] ' + violation.message + ' · ' + violation.snippet;
+            list.appendChild(item);
+          });
+          askViolations.appendChild(list);
+          askViolations.classList.remove('hidden');
+        } else {
+          askViolations.classList.add('hidden');
+        }
+        askPreview.textContent = passed
+          ? data.answer
+          : '门禁未通过，未向模型端点发送任何内容。';
+        askResult.classList.remove('hidden');
+      }
+
+      async function runAsk() {
+        var caseId = caseInput.value.trim();
+        var prompt = askPrompt.value.trim();
+        var endpoint = askEndpoint.value.trim();
+        var model = askModel.value.trim();
+        clearError(askError);
+        if (!caseId) {
+          showError(askError, '请填写 Case ID。');
+          return;
+        }
+        if (!prompt) {
+          showError(askError, '请填写提示词。');
+          return;
+        }
+        if (!endpoint || !model) {
+          showError(askError, '请填写模型端点与模型名。');
+          return;
+        }
+        if (!state.askFile && askText.value.length === 0) {
+          showError(askError, '请上传文件或粘贴待问询文本。');
+          return;
+        }
+        resetAskResult();
+        setBusy(askBtn, true, '门禁与模型调用中…');
+        try {
+          var payload = {
+            pack: state.pack,
+            caseId: caseId,
+            prompt: prompt,
+            endpoint: endpoint,
+            model: model,
+            partyNames: splitList(partyInput.value)
+          };
+          var apiKey = askApiKey.value.trim();
+          if (apiKey) {
+            payload.apiKey = apiKey;
+          }
+          if (state.askFile) {
+            payload.fileName = state.askFile.name;
+            payload.contentBase64 = await fileToBase64(state.askFile);
+          } else {
+            payload.fileName = 'pasted.txt';
+            payload.text = askText.value;
+          }
+          var data = await postJson('/api/ask', payload);
+          renderAsk(data);
+          saveSettings();
+          await refreshAudit();
+        } catch (error) {
+          showError(askError, error && error.message ? error.message : String(error));
+        } finally {
+          setBusy(askBtn, false);
+        }
+      }
+
       function formatTimestamp(value) {
         var date = new Date(value);
         if (isNaN(date.getTime())) {
@@ -1111,9 +1268,23 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
           restoreFileChip.textContent = '';
         }
       });
+      askFileInput.addEventListener('change', function () {
+        if (askFileInput.files && askFileInput.files.length > 0) {
+          selectAskFile(askFileInput.files[0]);
+        }
+        askFileInput.value = '';
+      });
+      askText.addEventListener('input', function () {
+        if (askText.value.length > 0 && state.askFile) {
+          state.askFile = null;
+          askFileChip.classList.add('hidden');
+          askFileChip.textContent = '';
+        }
+      });
 
       redactBtn.addEventListener('click', runRedact);
       restoreBtn.addEventListener('click', runRestore);
+      askBtn.addEventListener('click', runAsk);
       redactDownload.addEventListener('click', function () { triggerDownload(state.redactDownload); });
       restoreDownload.addEventListener('click', function () { triggerDownload(state.restoreDownload); });
 

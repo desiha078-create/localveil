@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
 import {
   existsSync,
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { FinancialNumericScaler } from '@localveil/core';
+import { signLicense, type LicenseTier } from '@localveil/license';
 import { parseDocx, parseXlsx } from '@localveil/parsers';
 
 import {
@@ -27,6 +32,35 @@ function makeWorkingDirectory(t: TestContext): string {
   const directory = mkdtempSync(join(tmpdir(), 'localveil-cli-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
+}
+
+function activateCliLicense(cwd: string, tier: LicenseTier = 'team'): void {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const privateKeyPem = privateKey
+    .export({ type: 'pkcs8', format: 'pem' })
+    .toString();
+  const publicKeyPem = publicKey
+    .export({ type: 'spki', format: 'pem' })
+    .toString();
+  const licenseKey = signLicense(
+    {
+      licenseId: `cli-${tier}-license`,
+      tier,
+      holder: 'LocalVeil CLI Tests',
+      seats: 1,
+      issuedAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: null,
+      features: [],
+    },
+    privateKeyPem,
+  );
+  mkdirSync(join(cwd, '.localveil'), { recursive: true });
+  writeFileSync(join(cwd, '.localveil', 'license.key'), `${licenseKey}\n`, 'utf8');
+  writeFileSync(
+    join(cwd, '.localveil', 'license-public.pem'),
+    publicKeyPem,
+    'utf8',
+  );
 }
 
 interface CliResult {
@@ -50,9 +84,95 @@ function runCli(args: string[], cwd: string, input?: string): CliResult {
   };
 }
 
+function runCliAsync(args: string[], cwd: string): Promise<CliResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, ...args], {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.once('error', reject);
+    child.once('close', (status) => {
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
+async function startCliMockModel(
+  t: TestContext,
+  responseContent: string,
+): Promise<{
+  endpoint: string;
+  capture: { count: number; bodies: string[] };
+}> {
+  const capture = { count: 0, bodies: [] as string[] };
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    request.on('end', () => {
+      capture.count += 1;
+      capture.bodies.push(Buffer.concat(chunks).toString('utf8'));
+      response.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      response.end(
+        JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: responseContent },
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error): void => reject(error);
+    server.once('error', onError);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', onError);
+      resolve();
+    });
+  });
+  t.after(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        });
+        server.closeAllConnections();
+      }),
+  );
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== 'string');
+  return {
+    endpoint: `http://127.0.0.1:${(address as AddressInfo).port}/v1`,
+    capture,
+  };
+}
+
 test('CLI redact/rehydrate persists a .txt case across processes and audit verify reports intact', (t) => {
   assert.match(readFileSync(CLI_PATH, 'utf8'), /^#!\/usr\/bin\/env node\r?\n/);
   const cwd = makeWorkingDirectory(t);
+  activateCliLicense(cwd);
   const caseId = 'cli-text-case';
   const rawText =
     [
@@ -118,10 +238,32 @@ test('CLI redact/rehydrate persists a .txt case across processes and audit verif
   assert.match(report.stdout, /^# LocalVeil Compliance Report/);
   assert.match(report.stdout, /\*\*Case ID:\*\* `cli-text-case`/);
   assert.match(report.stdout, /\*\*Audit entries for this case:\*\* 2/);
+
+  const reportJson = runCli(
+    ['audit', 'report', '--case', caseId, '--format', 'json'],
+    cwd,
+  );
+  assert.equal(reportJson.status, 0, reportJson.stderr);
+  const structured = JSON.parse(reportJson.stdout) as {
+    scope: string;
+    totals: { totalChecks: number; blockedChecks: number; highRiskBlocks: number };
+    chain: { intact: boolean };
+    timeRange: { from: string | null; to: string | null };
+    caseSummaries: Array<{ caseId: string }>;
+  };
+  assert.equal(structured.scope, 'case');
+  assert.equal(structured.totals.totalChecks, 2);
+  assert.equal(structured.totals.blockedChecks, 0);
+  assert.equal(structured.totals.highRiskBlocks, 0);
+  assert.equal(structured.chain.intact, true);
+  assert.ok(structured.timeRange.from);
+  assert.equal(structured.caseSummaries[0]?.caseId, caseId);
+  assert.equal(reportJson.stdout.includes(rawText), false);
 });
 
 test('CLI redact/rehydrate restores a DOCX contract without losing text', async (t) => {
   const cwd = makeWorkingDirectory(t);
+  activateCliLicense(cwd);
   const caseId = 'cli-docx-case';
   const original = await buildCliDocxFixture();
   const inputPath = join(cwd, 'contract.docx');
@@ -179,6 +321,7 @@ test('CLI redact/rehydrate restores a DOCX contract without losing text', async 
 
 test('CLI redact/rehydrate scales and restores a finance XLSX with conservation verification', async (t) => {
   const cwd = makeWorkingDirectory(t);
+  activateCliLicense(cwd);
   const caseId = 'cli-xlsx-case';
   const original = await buildCliXlsxFixture();
   const inputPath = join(cwd, 'ledger.xlsx');
@@ -265,6 +408,7 @@ test('CLI redact/rehydrate scales and restores a finance XLSX with conservation 
 
 test('CLI audit verify exits non-zero with the exact broken sequence after tampering', (t) => {
   const cwd = makeWorkingDirectory(t);
+  activateCliLicense(cwd);
   writeFileSync(join(cwd, 'note.txt'), 'contact alice@example.com\n', 'utf8');
   const redact = runCli(
     [
@@ -316,6 +460,7 @@ test('CLI pipe redacts stdin and preserves the text without any extra stdout noi
 
 test('CLI gate block exits non-zero, writes no output file, and prints only masked summaries', async (t) => {
   const cwd = makeWorkingDirectory(t);
+  activateCliLicense(cwd);
   const input = await buildCliSplitEmailDocxFixture();
   writeFileSync(join(cwd, 'split.docx'), input);
 
@@ -354,6 +499,53 @@ test('CLI gate block exits non-zero, writes no output file, and prints only mask
   const verify = runCli(['audit', 'verify'], cwd);
   assert.equal(verify.status, 0, verify.stderr);
   assert.match(verify.stdout, /audit: INTACT \(1 entries\)/);
+});
+
+test('CLI ask sends only gate-approved redacted text and prints the restored model answer', async (t) => {
+  const cwd = makeWorkingDirectory(t);
+  const modelReply =
+    '审查完成：[NET_ADDR_1] / [SECRET_1] / [NET_ADDR_2]';
+  const mock = await startCliMockModel(t, modelReply);
+  const rawText =
+    '客户 alice@example.com 的密钥是 sk-live-ask-1234567890，来源 10.2.3.4。\n';
+  writeFileSync(join(cwd, 'ask.txt'), rawText, 'utf8');
+
+  const result = await runCliAsync(
+    [
+      'ask',
+      'ask.txt',
+      '--pack',
+      'dev',
+      '--case',
+      'cli-ask-case',
+      '--prompt',
+      '请审查风险',
+      '--endpoint',
+      mock.endpoint,
+      '--model',
+      'qwen2.5',
+    ],
+    cwd,
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    result.stdout.trim(),
+    '审查完成：alice@example.com / sk-live-ask-1234567890 / 10.2.3.4',
+  );
+  assert.equal(result.stderr, '');
+  assert.equal(mock.capture.count, 1);
+  const body = mock.capture.bodies[0];
+  assert.ok(body);
+  for (const sensitive of [
+    'alice@example.com',
+    'sk-live-ask-1234567890',
+    '10.2.3.4',
+  ]) {
+    assert.equal(body.includes(sensitive), false);
+  }
+  assert.ok(body.includes('[NET_ADDR_1]'));
+  assert.ok(body.includes('[SECRET_1]'));
+  assert.ok(body.includes('[NET_ADDR_2]'));
 });
 
 test('CLI serve starts the web workbench on 127.0.0.1 and stays available', async (t) => {

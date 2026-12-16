@@ -17,8 +17,8 @@ import {
   LocalVeilEngine,
   defaultAuditLogPath,
   isPackName,
-  redactTextEphemerally,
   suggestOutputFileName,
+  type AuditReportFormat,
   type PackName,
   type RedactDocumentResult,
   type RehydrateDocumentResult,
@@ -32,13 +32,18 @@ const USAGE = [
   '  veil redact <inputFile> --pack <dev|legal|finance> --case <caseId> [--out <outFile>] [--party "公司A,张三"] [--amount-cols "收入,成本"]',
   '  veil rehydrate <inputFile> --pack <dev|legal|finance> --case <caseId> [--out <outFile>]',
   '  veil pipe --pack <dev|legal|finance> [--case <caseId>]',
+  '  veil ask <inputFile> --pack <dev|legal|finance> --case <caseId> --prompt "请审查风险" --endpoint http://127.0.0.1:11434/v1 --model qwen2.5 [--api-key ...] [--out <outFile>]',
   '  veil audit verify [--log <audit.jsonl>]',
-  '  veil audit report --case <caseId> [--log <audit.jsonl>]',
+  '  veil audit report [--case <caseId>] [--format markdown|json] [--log <audit.jsonl>]',
   '  veil serve [--port 4173]',
   '',
   'Notes:',
   '  - State is stored under ./.localveil (vaults, master.key or passphrase.salt, audit.jsonl).',
   '  - Supported document inputs: .docx, .xlsx and UTF-8 text (.log, .txt, .sql, .md).',
+  '  - With no license, LocalVeil runs the community tier (text redaction, gate, in-memory session).',
+  '    A pro/team license enables the persistent vault, DOCX/XLSX and finance scaling; team also locks localveil.policy.json and exports compliance reports.',
+  '    Activate via LOCALVEIL_LICENSE_KEY or ./.localveil/license.key plus the matching license-public.pem.',
+  '  - ask sends only gate-approved redacted text to the configured OpenAI-compatible endpoint.',
   '  - veil serve always binds to 127.0.0.1 and refuses to expose the workbench on 0.0.0.0.',
 ].join('\n');
 
@@ -209,7 +214,7 @@ async function commandRedact(args: string[]): Promise<number> {
 
   console.log('gate: PASS');
   console.log(`case: ${caseId}`);
-  console.log(`pack: ${pack}`);
+  console.log(`pack: ${result.pack}`);
   console.log(`entities: ${JSON.stringify(result.entityCounts)}`);
   if (result.financeProfile !== undefined) {
     console.log('finance: scaled amount columns recorded in local encrypted vault');
@@ -249,7 +254,7 @@ async function commandRehydrate(args: string[]): Promise<number> {
 
   console.log('checks: PASS');
   console.log(`case: ${caseId}`);
-  console.log(`pack: ${pack}`);
+  console.log(`pack: ${result.pack}`);
   console.log(`entities: ${JSON.stringify(result.entityCounts)}`);
   if (result.conservation !== undefined) {
     console.log(
@@ -263,6 +268,62 @@ async function commandRehydrate(args: string[]): Promise<number> {
     );
   }
   console.log(`output: ${outputPath}`);
+  return 0;
+}
+
+async function commandAsk(args: string[]): Promise<number> {
+  const { values, positionals } = parseCliArgs(args, {
+    pack: { type: 'string' },
+    case: { type: 'string' },
+    prompt: { type: 'string' },
+    endpoint: { type: 'string' },
+    model: { type: 'string' },
+    'api-key': { type: 'string' },
+    out: { type: 'string' },
+    party: { type: 'string' },
+  });
+  const inputArg = requireInputFile(positionals, 'ask');
+  const pack = requirePack(values.pack);
+  const caseId = requireOption(values.case, '--case');
+  const prompt = requireOption(values.prompt, '--prompt');
+  const endpoint = requireOption(values.endpoint, '--endpoint');
+  const model = requireOption(values.model, '--model');
+  const apiKey = optionalNonEmpty(values['api-key'], '--api-key');
+  const inputPath = resolve(inputArg);
+  const input = readFileSync(inputPath);
+
+  const engine = new LocalVeilEngine();
+  const result = await engine.askDocument({
+    fileName: basename(inputPath),
+    input,
+    pack,
+    caseId,
+    prompt,
+    endpoint,
+    model,
+    apiKey,
+    partyNames: values.party,
+  });
+
+  if (!result.gatePassed || result.answer === null) {
+    console.error('gate: BLOCKED');
+    console.error(`case: ${result.caseId}`);
+    console.error(`pack: ${result.pack}`);
+    console.error(`entities: ${JSON.stringify(result.entityCounts)}`);
+    printViolations(result.gateVerdict.violations);
+    return 1;
+  }
+
+  const out = optionalNonEmpty(values.out, '--out');
+  if (out !== undefined) {
+    const outputPath = resolve(out);
+    mkdirSync(dirname(outputPath), { recursive: true });
+    writeFileSync(outputPath, result.answer, 'utf8');
+    console.error(`output: ${outputPath}`);
+  }
+  process.stdout.write(
+    result.answer.endsWith('\n') ? result.answer : `${result.answer}\n`,
+  );
   return 0;
 }
 
@@ -286,35 +347,17 @@ async function commandPipe(args: string[]): Promise<number> {
   const pack = requirePack(values.pack);
   const caseId = optionalNonEmpty(values.case, '--case');
   const text = await readStdin();
-
-  if (caseId !== undefined) {
-    const engine = new LocalVeilEngine();
-    const result = await engine.pipeText({
-      text,
-      pack,
-      caseId,
-      partyNames: values.party,
-    });
-    if (!result.gatePassed) {
-      console.error('gate: BLOCKED');
-      console.error(`case: ${caseId}`);
-      console.error(`pack: ${pack}`);
-      console.error(`entities: ${JSON.stringify(result.entityCounts)}`);
-      printViolations(result.gateVerdict.violations);
-      return 1;
-    }
-    process.stdout.write(result.safeText);
-    return 0;
-  }
-
-  const result = redactTextEphemerally({
+  const engine = new LocalVeilEngine();
+  const result = await engine.pipeText({
     text,
     pack,
+    caseId,
     partyNames: values.party,
   });
   if (!result.gatePassed) {
     console.error('gate: BLOCKED');
-    console.error(`pack: ${pack}`);
+    console.error(`case: ${result.caseId}`);
+    console.error(`pack: ${result.pack}`);
     console.error(`entities: ${JSON.stringify(result.entityCounts)}`);
     printViolations(result.gateVerdict.violations);
     return 1;
@@ -353,18 +396,25 @@ function commandAuditReport(args: string[]): number {
   const { values, positionals } = parseCliArgs(args, {
     log: { type: 'string' },
     case: { type: 'string' },
+    format: { type: 'string' },
   });
   if (positionals.length > 0) {
     throw new CliUsageError('audit report does not accept positional arguments');
   }
-  const caseId = requireOption(values.case, '--case');
+  const caseId = optionalNonEmpty(values.case, '--case');
+  const rawFormat = values.format ?? 'markdown';
+  if (rawFormat !== 'markdown' && rawFormat !== 'json') {
+    throw new CliUsageError('--format must be markdown or json');
+  }
+  const format: AuditReportFormat = rawFormat;
   const logPath = resolve(optionalNonEmpty(values.log, '--log') ?? defaultAuditLogPath());
   if (!existsSync(logPath)) {
     console.error(`Audit log not found: ${logPath}`);
     return 1;
   }
-  const logger = new HashChainAuditLogger({ filePath: logPath });
-  process.stdout.write(logger.exportComplianceReport(caseId));
+  const engine = new LocalVeilEngine({ auditLogPath: logPath });
+  const report = engine.exportAuditReport(caseId ?? null, format);
+  process.stdout.write(format === 'json' ? `${report}\n` : report);
   return 0;
 }
 
@@ -441,6 +491,8 @@ async function main(argv: string[]): Promise<number> {
         return await commandRehydrate(rest);
       case 'pipe':
         return await commandPipe(rest);
+      case 'ask':
+        return await commandAsk(rest);
       case 'audit':
         return await commandAudit(rest);
       case 'serve':

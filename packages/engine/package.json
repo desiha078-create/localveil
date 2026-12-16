@@ -22,6 +22,8 @@
   },
   "dependencies": {
     "@localveil/core": "0.1.0",
+    "@localveil/license": "0.1.0",
+    "@localveil/llm-bridge": "0.1.0",
     "@localveil/pack-dev": "0.1.0",
     "@localveil/pack-finance": "0.1.0",
     "@localveil/pack-legal": "0.1.0",

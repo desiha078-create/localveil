@@ -7,7 +7,9 @@ audit chain records hashes and entity counts only.
 
 Week 2 added three industry policy packs (development, legal, finance) and
 lossless text / Word / Excel parsers. Week 3 adds an encrypted on-disk vault,
-the `veil` CLI and a local-only web workbench.
+the `veil` CLI and a local-only web workbench. Week 4 adds offline Ed25519
+licensing and tier entitlements, team policy locking, structured compliance
+reports, and a gate-enforced OpenAI-compatible AI bridge.
 
 ## Workspace
 
@@ -32,6 +34,8 @@ localveil/
 │  ├─ pack-legal/               # @localveil/pack-legal
 │  ├─ pack-finance/             # @localveil/pack-finance
 │  ├─ parsers/                  # @localveil/parsers (text, DOCX, XLSX)
+│  ├─ license/                  # @localveil/license (offline Ed25519 + tiers)
+│  ├─ llm-bridge/               # @localveil/llm-bridge (gated native fetch)
 │  └─ engine/                   # @localveil/engine shared CLI/web workflow
 └─ apps/
    ├─ cli/                      # package "localveil", bin "veil"
@@ -49,8 +53,8 @@ npm test
 
 The root `typecheck` command builds all packages in dependency order before
 running `tsc --noEmit` in each workspace, so a clean checkout works without a
-stale `dist` directory. Build order is core → packs → parsers → engine → web →
-CLI.
+stale `dist` directory. Build order is core → packs → parsers → license →
+llm-bridge → engine → web → CLI.
 
 `@localveil/core` has no runtime dependencies. Hashing/encryption and tests in
 core use only Node built-ins (`node:crypto`, `node:test`, `node:assert/strict`);
@@ -58,6 +62,8 @@ the only direct dev dependencies are `typescript` and `@types/node`. The packs
 depend only on `@localveil/core`; `@localveil/parsers` adds the lightweight
 `jszip` package for OOXML containers. The CLI and web apps depend on the shared
 `@localveil/engine` and add no runtime dependency beyond Node built-ins.
+`@localveil/license` and `@localveil/llm-bridge` use only Node built-ins
+(Ed25519 via `node:crypto` and native `fetch`).
 
 ## Local persistent state
 
@@ -67,6 +73,8 @@ The CLI and web workbench store state in `./.localveil` (ignored by git):
 .localveil/
 ├─ master.key                  # generated 32-byte local master key (default mode)
 ├─ passphrase.salt             # only when using an explicit passphrase
+├─ license.key                 # optional offline Ed25519 license activation
+├─ license-public.pem          # optional trust anchor for the license key
 ├─ audit.jsonl                 # SHA-256 hash-chained audit log
 └─ vaults/
    └─ <caseId>.enc.json        # AES-256-GCM encrypted mappings + scale profile
@@ -80,6 +88,125 @@ envelopes remain separately encrypted. The encrypted finance profile stores the
 rehydrate` can restore and validate XLSX totals without repeating
 `--amount-cols`.
 
+With no license key, LocalVeil runs the `community` tier in memory: text/log
+redaction, gate checks and a single in-memory session still work, but no vault,
+master key or audit JSONL is written. `pro` enables the persistent encrypted
+vault, DOCX/XLSX and finance scaling. `team` additionally enables policy-file
+locking and compliance report export.
+
+## Licensing and tier boundaries
+
+`@localveil/license` signs and verifies licenses 100% offline with Ed25519.
+A license key has the form:
+
+```text
+LV1.<base64urlPayload>.<base64urlEd25519Signature>
+```
+
+The signed payload is `{ licenseId, tier, holder, seats, issuedAt, expiresAt,
+features }`. The signature covers the exact encoded payload, so changing any
+payload or signature character fails verification. Expired, not-yet-valid,
+malformed and signature-invalid keys are rejected.
+
+| Tier | Entitlements |
+| --- | --- |
+| `community` | text/log redaction, outbound gate, in-memory session |
+| `pro` | community + persistent encrypted vault, DOCX/XLSX, finance-fidelity scaling |
+| `team` | pro + forced policy-file lock + JSON/Markdown compliance report export |
+
+Activation precedence for the key is: engine option `licenseKey` →
+`LOCALVEIL_LICENSE_KEY` → `LOCALVEIL_LICENSE_KEY_FILE` →
+`<dataDir>/license.key`. The trust anchor precedence is: option
+`licensePublicKeyPem` → `LOCALVEIL_LICENSE_PUBLIC_KEY` →
+`LOCALVEIL_LICENSE_PUBLIC_KEY_FILE` → `<dataDir>/license-public.pem` →
+the embedded `DEFAULT_LICENSE_PUBLIC_KEY_PEM`. Replace the embedded placeholder
+with the production public key before distribution; runtime code never imports
+or embeds a private key. A present-but-invalid/expired key fails closed.
+
+Local development/test issuance is provided by
+`packages/license/scripts/issue-license.mjs`. It generates a fresh keypair or
+reads a private-key file, and never runs inside the LocalVeil runtime:
+
+```bash
+npm run build
+node packages/license/scripts/issue-license.mjs --generate-keypair .localveil/dev-keys
+node packages/license/scripts/issue-license.mjs \
+  --private-key .localveil/dev-keys/private.pem \
+  --license-id dev-team-1 --tier team --holder "本地开发" --seats 5 \
+  --features "persistent-vault,docx,xlsx,finance-scaling,policy-lock,audit-report" \
+  --out .localveil/license.key
+# then copy .localveil/dev-keys/public.pem to .localveil/license-public.pem
+```
+
+Keep `private.pem` offline; never commit it or copy it into a runtime bundle.
+
+## Team policy and compliance reports
+
+The engine reads `<project-root>/localveil.policy.json` by default, or
+`LOCALVEIL_POLICY_PATH` / the engine `policyPath` option. A present policy file
+requires the `team` tier and fails closed otherwise. Admin locks take precedence:
+
+```json
+{
+  "lockedPack": "finance",
+  "customTerms": ["星河秘密项目"],
+  "blockedCategories": ["ORG"],
+  "requireAudit": true
+}
+```
+
+- `lockedPack` overrides the pack requested by the CLI, web client or engine.
+- `customTerms` are merged with caller terms and always applied.
+- `blockedCategories` hard-block an outbound payload whenever placeholders from
+  those entity categories would be emitted; no model dispatch occurs.
+- `requireAudit` requires the persistent audit mode.
+
+Compliance export is available as readable Markdown and structured JSON:
+
+```bash
+node apps/cli/dist/src/cli.js audit report --case case-1
+node apps/cli/dist/src/cli.js audit report --case case-1 --format json
+node apps/cli/dist/src/cli.js audit report --format json   # whole chain
+```
+
+Reports include total checks, blocked/high-risk counts, hash-chain `intact`
+status, audit time range, case summaries and hashed audit entries. They never
+contain raw inputs, outputs, placeholders or restored originals. The web API
+exposes the same team-only export at
+`GET /api/audit/report?case=<id>&format=markdown|json` (omit `case` for the
+whole chain).
+
+## Gated AI bridge
+
+`@localveil/llm-bridge` is a zero-SDK OpenAI-compatible adapter using Node's
+native `fetch`. Its only public model call path composes prompt + extracted
+document text, runs `executeSafePipeline` from `@localveil/core`, and performs
+the HTTP request exclusively inside the pipeline's `dispatch` callback. The
+`ZeroLeakInvariantGate` must return `passed: true` before `dispatch` is called;
+a blocked payload performs zero network requests. The prompt and file text are
+redacted together, so sensitive values in the instruction cannot bypass the
+gate. The model is instructed to preserve placeholders, and the returned answer
+is rehydrated locally.
+
+```bash
+node apps/cli/dist/src/cli.js ask contract.docx \
+  --pack legal --case case-1 \
+  --prompt "请审查风险" \
+  --endpoint http://127.0.0.1:11434/v1 --model qwen2.5
+
+# OpenAI-compatible remote endpoint with an optional API key:
+node apps/cli/dist/src/cli.js ask app.log --pack dev --case case-2 \
+  --prompt "总结故障原因" \
+  --endpoint https://api.example.com/v1 --model my-model --api-key "$MODEL_API_KEY"
+```
+
+Text/log asks work on the community tier. DOCX/XLSX asks require `pro`; policy
+locks and blocked categories still apply when a team policy file is present.
+`veil ask` prints the restored answer to stdout (optionally also writing it with `--out`).
+The workbench exposes the same flow at `POST /api/ask` with
+`{ fileName, text | contentBase64, pack, caseId, prompt, endpoint, model, apiKey?, partyNames? }`,
+and the page includes a minimal "AI 问询" panel.
+
 ## CLI
 
 ```bash
@@ -88,8 +215,10 @@ node apps/cli/dist/src/cli.js rehydrate contract.redacted.docx --pack legal --ca
 node apps/cli/dist/src/cli.js redact  ledger.xlsx --pack finance --case ledger-1 --amount-cols "金额" --out ledger.redacted.xlsx
 node apps/cli/dist/src/cli.js rehydrate ledger.redacted.xlsx --pack finance --case ledger-1 --out ledger.restored.xlsx
 cat prod.log | node apps/cli/dist/src/cli.js pipe --pack dev
+node apps/cli/dist/src/cli.js ask prod.log --pack dev --case case-2 --prompt "请总结风险" --endpoint http://127.0.0.1:11434/v1 --model qwen2.5
 node apps/cli/dist/src/cli.js audit verify
 node apps/cli/dist/src/cli.js audit report --case case-1
+node apps/cli/dist/src/cli.js audit report --case case-1 --format json
 node apps/cli/dist/src/cli.js serve --port 4173
 ```
 
@@ -100,7 +229,9 @@ bin through its workspace, for example
 after the first build also creates `node_modules/.bin/veil`. Gate-blocked
 commands exit non-zero, write no output file, and print only masked violation
 snippets. Audit verification exits non-zero with the exact broken sequence
-after tampering.
+after tampering. Persistent vault, DOCX/XLSX and finance commands require a
+pro or team license; `audit report` and policy locking require team. Without a
+key, text redaction/gating/pipe/ask still run in community memory mode.
 
 ## Local web workbench
 
@@ -115,12 +246,13 @@ npm exec --workspace localveil -- veil serve --port 4173
 `veil serve` (and `startWorkbenchServer`) hard-codes the listen address to
 `127.0.0.1`; there is no option to bind `0.0.0.0`. Requests with a non-loopback
 `Host` or `Origin` are rejected. The page is a single embedded HTML/CSS/JS
-document with no external assets, so it works offline. It exposes three
-JSON endpoints used by the UI:
+document with no external assets, so it works offline. It exposes:
 
 - `POST /api/redact` — `{ fileName, text | contentBase64, pack, caseId, partyNames?, amountColumns? }`
 - `POST /api/rehydrate` — `{ fileName, text | contentBase64, pack, caseId }`
+- `POST /api/ask` — `{ fileName, text | contentBase64, pack, caseId, prompt, endpoint, model, apiKey?, partyNames? }`
 - `GET /api/audit`, `GET /api/audit/verify` — list entries / verify the hash chain
+- `GET /api/audit/report?case=&format=markdown|json` — team-only compliance report
 
 ## Package APIs
 
@@ -148,10 +280,19 @@ JSON endpoints used by the UI:
     scale only explicitly selected amount columns.
 - `@localveil/core` (week 3): `EncryptedFileVaultStore`, `FinanceScaleProfile`,
   `getFinanceProfile` / `setFinanceProfile` and `getScaleContext` /
-  `setScaleContext`.
+  `setScaleContext`. Week 4 adds `buildComplianceReport`,
+  `exportComplianceJson` and enhanced `exportComplianceReport`.
+- `@localveil/license`: `signLicense`, `verifyLicense`,
+  `checkFeatureEntitlement`, `getEntitledFeatures`, `LICENSE_FEATURES` and
+  `DEFAULT_LICENSE_PUBLIC_KEY_PEM`. `signLicense`/`verifyLicense` use Ed25519;
+  verification enforces schema and validity timestamps.
+- `@localveil/llm-bridge`: `askOpenAiCompatible` and chat helpers. The public
+  call path only performs `fetch` inside `executeSafePipeline`'s dispatch after
+  the gate passes.
 - `@localveil/engine`: shared `LocalVeilEngine` used by CLI and web. It
-  orchestrates pack selection, persistent vault/audit, document redaction,
-  rehydration, finance XLSX conservation and audit reporting.
+  orchestrates tier entitlements, policy lock, persistent vault/audit, document
+  redaction, rehydration, finance XLSX conservation, gated AI asks and
+  compliance reporting.
 
 ## Security invariants
 
@@ -166,6 +307,16 @@ JSON endpoints used by the UI:
   result. A broken hash-chain link reports the exact failing sequence.
 - A blocked outbound payload never reaches `dispatch`; the failed attempt is
   still recorded in the audit chain.
+- License signatures are verified offline with Ed25519 before any non-community
+  feature is enabled. A missing key means community; an invalid or expired key
+  fails closed.
+- A policy file requires the team tier. Locked packs/custom terms override
+  caller choices, and blocked categories prevent model dispatch before any HTTP
+  request is made.
+- The AI bridge redacts the prompt and document together through
+  `executeSafePipeline`; API keys stay in request headers and are never logged.
+- Compliance JSON/Markdown exports contain hashes, counts, chain status and
+  timestamps only; no raw inputs, outputs, placeholders or originals.
 - Persistent vault files and finance scale profiles are encrypted with
   AES-256-GCM on disk; never commit `.localveil/` or the master key.
 - Rule priority resolves overlapping matches (`priority`, then earliest start,

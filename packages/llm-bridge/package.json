@@ -1,0 +1,31 @@
+{
+  "name": "@localveil/llm-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native-fetch OpenAI-compatible chat adapter that only fires after the LocalVeil zero-leak gate passes.",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@localveil/core": "0.1.0"
+  },
+  "devDependencies": {
+    "@localveil/pack-dev": "0.1.0",
+    "@types/node": "^24.19.5",
+    "typescript": "5.9.3"
+  }
+}

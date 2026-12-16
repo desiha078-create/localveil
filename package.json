@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "typecheck": "npm run build && npm run typecheck --workspaces --if-present",
-    "build": "npm run build -w @localveil/core && npm run build -w @localveil/pack-dev && npm run build -w @localveil/pack-finance && npm run build -w @localveil/pack-legal && npm run build -w @localveil/parsers && npm run build -w @localveil/engine && npm run build -w @localveil/web && npm run build -w localveil",
+    "build": "npm run build -w @localveil/core && npm run build -w @localveil/pack-dev && npm run build -w @localveil/pack-finance && npm run build -w @localveil/pack-legal && npm run build -w @localveil/parsers && npm run build -w @localveil/license && npm run build -w @localveil/llm-bridge && npm run build -w @localveil/engine && npm run build -w @localveil/web && npm run build -w localveil",
     "test": "npm run test --workspaces --if-present"
   },
   "engines": {

@@ -9,7 +9,8 @@ import { isPlaceholder, type VaultStore } from './vault.js';
 export type GateViolationCode =
   | 'RESIDUAL_ORIGINAL'
   | 'FORBIDDEN_LEAK_PATTERN'
-  | 'MALFORMED_PLACEHOLDER';
+  | 'MALFORMED_PLACEHOLDER'
+  | 'POLICY_BLOCKED_CATEGORY';
 
 export interface GateViolation {
   code: GateViolationCode;
