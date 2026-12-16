@@ -2,7 +2,7 @@
   "name": "@localveil/parsers",
   "version": "0.1.0",
   "private": true,
-  "description": "Lossless LocalVeil parsers for text/logs, Word DOCX text nodes and Excel XLSX cells.",
+  "description": "Lossless LocalVeil parsers for text/logs, Word DOCX text nodes, Excel XLSX cells, and read-only PDF text extraction.",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
@@ -22,7 +22,8 @@
   },
   "dependencies": {
     "@localveil/core": "0.1.0",
-    "jszip": "^3.10.2"
+    "jszip": "^3.10.2",
+    "unpdf": "0.12.2"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

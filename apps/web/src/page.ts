@@ -403,6 +403,16 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
     .summary-hint { color: var(--text-3); font-size: 11px; font-weight: 500; }
     .advanced-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 12px; }
     .step-footnote { margin-top: 14px; color: var(--text-3); font-size: 11px; }
+    .pdf-note {
+      margin-top: 10px;
+      padding: 9px 11px;
+      border: 1px solid var(--accent-border);
+      border-radius: 9px;
+      background: var(--accent-soft);
+      color: var(--text-2);
+      font-size: 11px;
+      line-height: 1.55;
+    }
 
     .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 12px; }
     .primary, .secondary, .ghost {
@@ -741,6 +751,29 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
     .license-form { display: flex; flex-direction: column; gap: 8px; }
     .license-form textarea { min-height: 88px; }
     .license-note { color: var(--text-3); font-size: 11px; line-height: 1.65; }
+    .data-dir-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-2);
+      color: var(--text-2);
+      font-size: 11px;
+      line-height: 1.5;
+    }
+    .data-dir-label { flex-shrink: 0; color: var(--text-3); }
+    .data-dir-path {
+      flex: 1 1 220px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      color: var(--text-2);
+      font-family: var(--mono);
+      font-size: 10.5px;
+    }
+    .data-dir-strip .ghost { flex-shrink: 0; }
     .report-preview {
       flex: 1;
       max-height: 62vh;
@@ -919,10 +952,11 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
           </div>
           <div class="dropzone-copy">
             <strong>拖拽文件到此处，或点击选择</strong>
-            <span>.log / .txt / .sql / .md / .docx / .xlsx</span>
+            <span>.log / .txt / .sql / .md / .docx / .xlsx / .pdf</span>
           </div>
-          <input type="file" id="redactFile" accept=".log,.txt,.sql,.md,.docx,.xlsx" hidden>
+          <input type="file" id="redactFile" accept=".log,.txt,.sql,.md,.docx,.xlsx,.pdf" hidden>
         </div>
+        <div class="pdf-note">PDF 支持提取文本脱敏与 AI 审阅，还原后导出文本/Markdown 报告</div>
         <div class="dropzone-or"><span>或直接粘贴文本 / 日志</span></div>
         <textarea id="redactText" spellcheck="false" aria-label="待脱敏文本" placeholder="粘贴日志、SQL、合同片段或其他待发送给 AI 的文本…"></textarea>
         <div class="actions">
@@ -1041,7 +1075,7 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         </div>
         <div class="ask-input-row">
           <label class="file-button" for="askFile" role="button" tabindex="0">选择文件
-            <input type="file" id="askFile" accept=".log,.txt,.sql,.md,.docx,.xlsx" hidden>
+            <input type="file" id="askFile" accept=".log,.txt,.sql,.md,.docx,.xlsx,.pdf" hidden>
           </label>
           <span class="file-chip hidden" id="askFileChip"></span>
         </div>
@@ -1098,9 +1132,9 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
           </div>
           <div class="dropzone-copy">
             <strong>上传 AI 修改或审核后的脱敏文件</strong>
-            <span>支持 .docx / .xlsx / .txt，或粘贴含占位符的 AI 回复</span>
+            <span>支持 .docx / .xlsx / .pdf / .txt，或粘贴含占位符的 AI 回复</span>
           </div>
-          <input type="file" id="restoreFile" accept=".log,.txt,.sql,.md,.docx,.xlsx" hidden>
+          <input type="file" id="restoreFile" accept=".log,.txt,.sql,.md,.docx,.xlsx,.pdf" hidden>
         </div>
         <div class="dropzone-or"><span>或粘贴 AI 回复文本</span></div>
         <textarea id="restoreText" spellcheck="false" aria-label="AI 回复文本" placeholder="粘贴含 [ORG_A] 等占位符的 AI 回复；将使用同一 Case ID 的本地加密 Vault 还原…"></textarea>
@@ -1191,6 +1225,11 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
       </table>
     </div>
     <div class="alert hidden" id="auditError" role="alert"></div>
+    <div class="data-dir-strip">
+      <span class="data-dir-label">本地加密数据目录：</span>
+      <code class="data-dir-path" id="auditDataDir">读取中…</code>
+      <button type="button" class="ghost small" id="auditCopyDataDir" disabled>复制路径</button>
+    </div>
   </aside>
 
   <div class="modal-backdrop hidden" id="licenseModal" role="dialog" aria-modal="true" aria-labelledby="licenseTitle">
@@ -1219,7 +1258,12 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         </div>
         <div class="alert hidden" id="licenseError" role="alert"></div>
       </div>
-      <p class="license-note">Community：文本/日志脱敏、门禁校验与单次内存会话；Pro：持久化加密 Vault、.docx/.xlsx 原格式回填与财务保真缩放；Team：强制策略锁定与合规报告导出。</p>
+      <p class="license-note">Community：文本/日志/PDF 文本脱敏、门禁校验与单次内存会话；Pro：持久化加密 Vault、.docx/.xlsx 原格式回填与财务保真缩放；Team：强制策略锁定与合规报告导出。</p>
+      <div class="data-dir-strip">
+        <span class="data-dir-label">本地加密数据目录：</span>
+        <code class="data-dir-path" id="licenseDataDir">读取中…</code>
+        <button type="button" class="ghost small" id="licenseCopyDataDir" disabled>复制路径</button>
+      </div>
     </div>
   </div>
 
@@ -1263,7 +1307,8 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         restorePreviewText: '',
         askAnswer: null,
         report: null,
-        license: null
+        license: null,
+        dataDir: ''
       };
 
       function $(id) { return document.getElementById(id); }
@@ -1323,6 +1368,8 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
       var auditError = $('auditError');
       var auditRefresh = $('auditRefresh');
       var auditVerify = $('auditVerify');
+      var auditDataDir = $('auditDataDir');
+      var auditCopyDataDir = $('auditCopyDataDir');
       var auditDrawer = $('auditDrawer');
       var auditOverlay = $('auditOverlay');
       var auditToggle = $('auditToggle');
@@ -1341,6 +1388,8 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
       var licenseKeyInput = $('licenseKeyInput');
       var licenseActivateBtn = $('licenseActivateBtn');
       var licenseError = $('licenseError');
+      var licenseDataDir = $('licenseDataDir');
+      var licenseCopyDataDir = $('licenseCopyDataDir');
       var reportModal = $('reportModal');
       var reportTitle = $('reportTitle');
       var reportMeta = $('reportMeta');
@@ -2379,6 +2428,35 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         licenseDetails.appendChild(row);
       }
 
+      function renderDataDir() {
+        var text = state.dataDir || '读取中…';
+        if (auditDataDir) {
+          auditDataDir.textContent = text;
+        }
+        if (licenseDataDir) {
+          licenseDataDir.textContent = text;
+        }
+        var available = Boolean(state.dataDir);
+        if (auditCopyDataDir) {
+          auditCopyDataDir.disabled = !available;
+        }
+        if (licenseCopyDataDir) {
+          licenseCopyDataDir.disabled = !available;
+        }
+      }
+
+      async function refreshDataDir() {
+        try {
+          var data = await getJson('/api/health');
+          if (data && typeof data.dataDir === 'string' && data.dataDir.length > 0) {
+            state.dataDir = data.dataDir;
+            renderDataDir();
+          }
+        } catch (error) {
+          // The license-status request can still provide the path.
+        }
+      }
+
       function renderLicenseStatus(data) {
         var tier = data && typeof data.tier === 'string' ? data.tier : 'community';
         if (tier !== 'community' && tier !== 'pro' && tier !== 'team') {
@@ -2386,6 +2464,10 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         }
         var license = data && data.license ? data.license : null;
         state.license = data || null;
+        if (data && typeof data.dataDir === 'string' && data.dataDir.length > 0) {
+          state.dataDir = data.dataDir;
+          renderDataDir();
+        }
         licenseStatusBtn.setAttribute('data-tier', tier);
         licensePillText.textContent = tierLabel(tier);
         setStatus(licenseTierBadge, tierLabel(tier), 'tier-' + tier);
@@ -2408,7 +2490,7 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
         } else {
           var note = document.createElement('div');
           note.className = 'license-detail-value';
-          note.textContent = '当前使用 Community 模式：文本/日志脱敏、门禁校验与单次内存会话。';
+          note.textContent = '当前使用 Community 模式：文本/日志/PDF 文本脱敏、门禁校验与单次内存会话。';
           licenseDetails.appendChild(note);
         }
         clearError(licenseError);
@@ -2567,6 +2649,12 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
       copyAskBtn.addEventListener('click', function () {
         copyText(state.askAnswer, 'AI 回答');
       });
+      auditCopyDataDir.addEventListener('click', function () {
+        copyText(state.dataDir, '数据目录');
+      });
+      licenseCopyDataDir.addEventListener('click', function () {
+        copyText(state.dataDir, '数据目录');
+      });
 
       tabAsk.addEventListener('click', function () { activateTab('ask', true); });
       tabRestore.addEventListener('click', function () { activateTab('restore', true); });
@@ -2646,6 +2734,8 @@ export const WORKBENCH_HTML = String.raw`<!doctype html>
       }
       applyPack(state.pack, false);
       saveSettings();
+      renderDataDir();
+      void refreshDataDir();
       void refreshAudit();
       void refreshLicenseStatus(false);
     })();

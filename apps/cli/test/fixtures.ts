@@ -49,17 +49,19 @@ export async function buildCliDocxFixture(): Promise<Buffer> {
 }
 
 /**
- * A deliberately split email across two runs. The parser preserves run
- * formatting and does not merge text nodes for redaction, but the joined
- * outbound text is still caught by the gate's forbidden pattern.
+ * A resident identity number deliberately split across three runs. The
+ * paragraph-level DOCX redactor merges those runs for matching; the dev pack
+ * does not own that category, so the joined outbound text must still be caught
+ * by the gate's built-in forbidden pattern.
  */
-export async function buildCliSplitEmailDocxFixture(): Promise<Buffer> {
+export async function buildCliGateBlockDocxFixture(): Promise<Buffer> {
   return buildDocxFromXml(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="${WORD_NS}">
   <w:body>
     <w:p>
-      <w:r><w:t xml:space="preserve">contact alice@example.</w:t></w:r>
-      <w:r><w:t>com now</w:t></w:r>
+      <w:r><w:t xml:space="preserve">身份证号：110105</w:t></w:r>
+      <w:r><w:t>194912</w:t></w:r>
+      <w:r><w:t>31002X</w:t></w:r>
     </w:p>
     <w:sectPr/>
   </w:body>
@@ -136,4 +138,46 @@ export async function buildCliXlsxFixture(): Promise<Buffer> {
   zip.file('xl/sharedStrings.xml', sharedStrings);
   zip.file('xl/worksheets/sheet1.xml', sheet1);
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+function escapePdfText(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+/**
+ * Builds a tiny, valid single-page PDF with one extractable text stream.
+ * Offsets are computed dynamically, so tests do not need a binary fixture.
+ */
+export function buildCliPdfFixture(text: string): Buffer {
+  const stream = [
+    'BT',
+    '/F1 12 Tf',
+    '72 720 Td',
+    `(${escapePdfText(text)}) Tj`,
+    'ET',
+  ].join('\n');
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${Buffer.byteLength(stream, 'utf8')} >>\nstream\n${stream}\nendstream`,
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  for (let index = 0; index < objects.length; index += 1) {
+    offsets.push(Buffer.byteLength(pdf, 'utf8'));
+    pdf += `${index + 1} 0 obj\n${objects[index]}\nendobj\n`;
+  }
+  const xrefOffset = Buffer.byteLength(pdf, 'utf8');
+  pdf += `xref\n0 ${objects.length + 1}\n`;
+  pdf += '0000000000 65535 f \n';
+  for (const offset of offsets) {
+    pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf +=
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\n` +
+    `startxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, 'utf8');
 }

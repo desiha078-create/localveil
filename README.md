@@ -11,6 +11,9 @@ the `veil` CLI and a local-only web workbench. Week 4 adds offline Ed25519
 licensing and tier entitlements, team policy locking, structured compliance
 reports, and a gate-enforced OpenAI-compatible AI bridge. Week 5 adds the
 minimal Electron desktop shell and its standalone esbuild server bundle.
+The hardening pass adds paragraph-level DOCX redaction across split runs,
+read-only PDF text extraction, a fixed official Ed25519 trust anchor, and
+branded desktop icons.
 
 ## Workspace
 
@@ -34,7 +37,7 @@ localveil/
 │  ├─ pack-dev/                 # @localveil/pack-dev
 │  ├─ pack-legal/               # @localveil/pack-legal
 │  ├─ pack-finance/             # @localveil/pack-finance
-│  ├─ parsers/                  # @localveil/parsers (text, DOCX, XLSX)
+│  ├─ parsers/                  # @localveil/parsers (text, DOCX, XLSX, PDF text extraction)
 │  ├─ license/                  # @localveil/license (offline Ed25519 + tiers)
 │  ├─ llm-bridge/               # @localveil/llm-bridge (gated native fetch)
 │  └─ engine/                   # @localveil/engine shared CLI/web workflow
@@ -62,7 +65,8 @@ llm-bridge → engine → web → CLI → desktop.
 core use only Node built-ins (`node:crypto`, `node:test`, `node:assert/strict`);
 the only direct dev dependencies are `typescript` and `@types/node`. The packs
 depend only on `@localveil/core`; `@localveil/parsers` adds the lightweight
-`jszip` package for OOXML containers. The CLI and web apps depend on the shared
+`jszip` package for OOXML containers and `unpdf` for read-only PDF text
+extraction. The CLI and web apps depend on the shared
 `@localveil/engine` and add no runtime dependency beyond Node built-ins.
 `@localveil/license` and `@localveil/llm-bridge` use only Node built-ins
 (Ed25519 via `node:crypto` and native `fetch`).
@@ -90,11 +94,11 @@ envelopes remain separately encrypted. The encrypted finance profile stores the
 rehydrate` can restore and validate XLSX totals without repeating
 `--amount-cols`.
 
-With no license key, LocalVeil runs the `community` tier in memory: text/log
-redaction, gate checks and a single in-memory session still work, but no vault,
-master key or audit JSONL is written. `pro` enables the persistent encrypted
-vault, DOCX/XLSX and finance scaling. `team` additionally enables policy-file
-locking and compliance report export.
+With no license key, LocalVeil runs the `community` tier in memory: text/log and
+PDF text redaction, gate checks and a single in-memory session still work, but
+no vault, master key or audit JSONL is written. `pro` enables the persistent
+encrypted vault, DOCX/XLSX original-format round trips and finance scaling.
+`team` additionally enables policy-file locking and compliance report export.
 
 ## Licensing and tier boundaries
 
@@ -112,8 +116,8 @@ malformed and signature-invalid keys are rejected.
 
 | Tier | Entitlements |
 | --- | --- |
-| `community` | text/log redaction, outbound gate, in-memory session |
-| `pro` | community + persistent encrypted vault, DOCX/XLSX, finance-fidelity scaling |
+| `community` | text/log/PDF text redaction, outbound gate, in-memory session |
+| `pro` | community + persistent encrypted vault, DOCX/XLSX original-format round trips, finance-fidelity scaling |
 | `team` | pro + forced policy-file lock + JSON/Markdown compliance report export |
 
 Activation precedence for the key is: engine option `licenseKey` →
@@ -121,16 +125,29 @@ Activation precedence for the key is: engine option `licenseKey` →
 `<dataDir>/license.key`. The trust anchor precedence is: option
 `licensePublicKeyPem` → `LOCALVEIL_LICENSE_PUBLIC_KEY` →
 `LOCALVEIL_LICENSE_PUBLIC_KEY_FILE` → `<dataDir>/license-public.pem` →
-the embedded `DEFAULT_LICENSE_PUBLIC_KEY_PEM`. Replace the embedded placeholder
-with the production public key before distribution; runtime code never imports
-or embeds a private key. A present-but-invalid/expired key fails closed.
+the fixed official `OFFICIAL_LICENSE_PUBLIC_KEY_PEM` in
+`packages/license/src/official-public-key.ts`. The matching Ed25519 private key
+is kept outside the repository at
+`%USERPROFILE%\.localveil-issuer\official-private.pem` (or
+`~/.localveil-issuer/official-private.pem`). Runtime code never imports or
+embeds a private key. A present-but-invalid/expired key fails closed.
 
-Local development/test issuance is provided by
-`packages/license/scripts/issue-license.mjs`. It generates a fresh keypair or
-reads a private-key file, and never runs inside the LocalVeil runtime:
+Local issuance is provided by `packages/license/scripts/issue-license.mjs`.
+Without an explicit key option it reads the official private key from outside
+the repository; it can also read a specific private-key file or generate a
+fresh offline keypair for development and tests. It never runs inside the
+LocalVeil runtime:
 
 ```bash
 npm run build
+
+# Production issuance (defaults to the official private key outside this repo)
+node packages/license/scripts/issue-license.mjs \
+  --license-id team-example-1 --tier team --holder "示例客户" --seats 5 \
+  --features "persistent-vault,docx,xlsx,finance-scaling,policy-lock,audit-report" \
+  --out .localveil/license.key
+
+# Development/test keypair and issuance
 node packages/license/scripts/issue-license.mjs --generate-keypair .localveil/dev-keys
 node packages/license/scripts/issue-license.mjs \
   --private-key .localveil/dev-keys/private.pem \
@@ -140,7 +157,9 @@ node packages/license/scripts/issue-license.mjs \
 # then copy .localveil/dev-keys/public.pem to .localveil/license-public.pem
 ```
 
-Keep `private.pem` offline; never commit it or copy it into a runtime bundle.
+Keep private keys offline; never commit one or copy it into a runtime bundle.
+The repository ignores `*.pem`, but that safety net is not a substitute for
+checking what is staged.
 
 ## Team policy and compliance reports
 
@@ -202,8 +221,9 @@ node apps/cli/dist/src/cli.js ask app.log --pack dev --case case-2 \
   --endpoint https://api.example.com/v1 --model my-model --api-key "$MODEL_API_KEY"
 ```
 
-Text/log asks work on the community tier. DOCX/XLSX asks require `pro`; policy
-locks and blocked categories still apply when a team policy file is present.
+Text/log/PDF asks work on the community tier. DOCX/XLSX asks require `pro`;
+policy locks and blocked categories still apply when a team policy file is
+present.
 `veil ask` prints the restored answer to stdout (optionally also writing it with `--out`).
 The workbench exposes the same flow at `POST /api/ask` with
 `{ fileName, text | contentBase64, pack, caseId, prompt, endpoint, model, apiKey?, partyNames? }`,
@@ -214,6 +234,7 @@ and the page includes a minimal "AI 问询" panel.
 ```bash
 node apps/cli/dist/src/cli.js redact  contract.docx --pack legal   --case case-1 --party "北京星河科技有限公司,张伟" --out contract.redacted.docx
 node apps/cli/dist/src/cli.js rehydrate contract.redacted.docx --pack legal --case case-1 --out contract.restored.docx
+node apps/cli/dist/src/cli.js redact  contract.pdf --pack legal --case case-1 --out contract.redacted.txt
 node apps/cli/dist/src/cli.js redact  ledger.xlsx --pack finance --case ledger-1 --amount-cols "金额" --out ledger.redacted.xlsx
 node apps/cli/dist/src/cli.js rehydrate ledger.redacted.xlsx --pack finance --case ledger-1 --out ledger.restored.xlsx
 cat prod.log | node apps/cli/dist/src/cli.js pipe --pack dev
@@ -232,8 +253,10 @@ after the first build also creates `node_modules/.bin/veil`. Gate-blocked
 commands exit non-zero, write no output file, and print only masked violation
 snippets. Audit verification exits non-zero with the exact broken sequence
 after tampering. Persistent vault, DOCX/XLSX and finance commands require a
-pro or team license; `audit report` and policy locking require team. Without a
-key, text redaction/gating/pipe/ask still run in community memory mode.
+pro or team license; `audit report` and policy locking require team. PDF input
+is extracted to text at every tier and redacted/restored PDF downloads are
+UTF-8 `.txt` files. Without a key, text/PDF redaction, gating, pipe and ask
+still run in community memory mode.
 
 ## Local web workbench
 
@@ -252,7 +275,8 @@ document with no external assets, so it works offline. The refreshed workbench
 uses a three-step workflow, light/dark themes, an authorization panel and an
 audit drawer with compliance report export. It exposes:
 
-- `GET /api/license`, `POST /api/license` — read current tier/license, or verify and persist `{ licenseKey }` to `<dataDir>/license.key`
+- `GET /api/health` — loopback-only health response including the actual `dataDir`
+- `GET /api/license`, `POST /api/license` — read current tier/license and `dataDir`, or verify and persist `{ licenseKey }` to `<dataDir>/license.key`
 - `POST /api/redact` — `{ fileName, text | contentBase64, pack, caseId, partyNames?, amountColumns? }`
 - `POST /api/rehydrate` — `{ fileName, text | contentBase64, pack, caseId }`
 - `POST /api/ask` — `{ fileName, text | contentBase64, pack, caseId, prompt, endpoint, model, apiKey?, partyNames? }`
@@ -285,11 +309,14 @@ and focuses the existing window on a second launch. BrowserWindow uses
 `autoHideMenuBar`, `contextIsolation: true`, `nodeIntegration: false` and
 `sandbox: true`; `will-navigate` is limited to the exact local server origin
 and `setWindowOpenHandler` denies all new windows. The server is closed both on
-window close and during `before-quit`.
+window close and during `before-quit`. A reproducible, dependency-free Node
+script generates the shield-style `build/icon.png` and multi-size
+`build/icon.ico`; the main process uses `dist/icon.png`, which the build copies
+from the generated PNG.
 
 `electron-builder` is configured for Windows `nsis` + `portable` and macOS
-`dmg` targets, with macOS signing disabled for test builds. Packaging includes
-`dist/**` only.
+`dmg` targets, with `win.icon`/`mac.icon` explicitly configured and macOS
+signing disabled for test builds. Packaging includes `dist/**` only.
 
 ## Package APIs
 
@@ -312,17 +339,25 @@ window close and during `before-quit`.
   - `parseDocx`, `redactDocx`, `rehydrateDocx`, `applyDocxTextEdits`,
     `appendDocxReviewComments` edit only `<w:t>` node content and append a
     review appendix, leaving fonts, paragraphs, tables and styles untouched.
+    Redaction/rehydration concatenate each paragraph's `<w:t>` nodes for
+    matching, so entities or placeholders split over several runs are handled;
+    the complete replacement is written into the first hit run.
   - `parseXlsx`, `redactXlsx`, `rehydrateXlsx`, `flattenXlsxText` distinguish
     shared/inline strings from numeric cells, edit shared strings in place, and
     scale only explicitly selected amount columns.
+  - `extractPdfText` extracts read-only plain text from PDF bytes without a
+    browser worker or native dependency. PDF output is UTF-8 text, never a
+    reconstructed PDF.
 - `@localveil/core` (week 3): `EncryptedFileVaultStore`, `FinanceScaleProfile`,
   `getFinanceProfile` / `setFinanceProfile` and `getScaleContext` /
   `setScaleContext`. Week 4 adds `buildComplianceReport`,
   `exportComplianceJson` and enhanced `exportComplianceReport`.
 - `@localveil/license`: `signLicense`, `verifyLicense`,
   `checkFeatureEntitlement`, `getEntitledFeatures`, `LICENSE_FEATURES` and
-  `DEFAULT_LICENSE_PUBLIC_KEY_PEM`. `signLicense`/`verifyLicense` use Ed25519;
-  verification enforces schema and validity timestamps.
+  `DEFAULT_LICENSE_PUBLIC_KEY_PEM` / `OFFICIAL_LICENSE_PUBLIC_KEY_PEM`.
+  `signLicense`/`verifyLicense` use Ed25519; verification enforces schema and
+  validity timestamps, and `verifyLicense` uses the official public key when no
+  custom trust anchor is supplied.
 - `@localveil/llm-bridge`: `askOpenAiCompatible` and chat helpers. The public
   call path only performs `fetch` inside `executeSafePipeline`'s dispatch after
   the gate passes.
@@ -359,9 +394,10 @@ window close and during `before-quit`.
 - Rule priority resolves overlapping matches (`priority`, then earliest start,
   then longest match), which is how explicit legal party names win over a
   broader organisation suffix pattern.
-- Parser redaction works within each text node/run so restoration preserves the
-  original formatting structure. DOCX/XLSX values split across separate runs
-  are not merged; the gate still rejects any known original or high-risk secret
-  that survives in the outbound text.
+- DOCX redaction/rehydration concatenates each paragraph's runs for matching,
+  so values or placeholders split across runs are handled, while all original
+  run, paragraph and table elements remain in place. XLSX redaction remains
+  cell/text-node scoped. PDF files are extraction-only inputs; the outbound
+  gate still runs on the extracted text before any model dispatch.
 - XLSX numeric scaling skips formula cells (`<f>`); literal numeric cells keep
   their style indexes and all other worksheet XML byte-for-byte.

@@ -156,6 +156,10 @@ test('workbench binds only to 127.0.0.1 and serves the offline single-page UI', 
     'type="file"',
     'redactDownload',
     'restoreDownload',
+    'accept=".log,.txt,.sql,.md,.docx,.xlsx,.pdf"',
+    'PDF 支持提取文本脱敏与 AI 审阅，还原后导出文本/Markdown 报告',
+    'id="auditDataDir"',
+    'id="licenseDataDir"',
   ]) {
     assert.ok(html.includes(marker), `workbench HTML missing ${marker}`);
   }
@@ -175,6 +179,15 @@ test('workbench binds only to 127.0.0.1 and serves the offline single-page UI', 
     ok: true,
     service: 'localveil-web',
     host: '127.0.0.1',
+    dataDir,
+  });
+
+  const licenseResponse = await fetch(`${server.url}/api/license`);
+  assert.equal(licenseResponse.status, 200);
+  assert.deepEqual(await licenseResponse.json(), {
+    tier: 'community',
+    license: null,
+    dataDir,
   });
 });
 

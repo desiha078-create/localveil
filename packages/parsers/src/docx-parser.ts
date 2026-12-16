@@ -3,7 +3,6 @@ import JSZip from 'jszip';
 import {
   createPlaceholderRegex,
   redactText,
-  rehydrateText,
   type PolicyPack,
   type RedactionMatch,
   type VaultStore,
@@ -13,6 +12,7 @@ import {
   escapeXmlText,
   findXmlTextElements,
   rewriteXmlTextElements,
+  type XmlTextElement,
 } from './xml.js';
 
 const DOCUMENT_PATH = 'word/document.xml';
@@ -37,8 +37,13 @@ export interface ParsedDocx {
 }
 
 export interface DocxRedactionMatch extends RedactionMatch {
-  /** Index among the document's `<w:t>` elements. Offsets are node-local. */
+  /**
+   * Index among the document's `<w:t>` elements that receives the complete
+   * placeholder. `start`/`end` are offsets in the concatenated paragraph text.
+   */
   nodeIndex: number;
+  /** Index of the paragraph group within the document. */
+  paragraphIndex: number;
 }
 
 export interface DocxRedactionResult {
@@ -67,14 +72,138 @@ export interface DocxReviewCommentObject {
 
 export type DocxReviewComment = string | DocxReviewCommentObject;
 
-function parseDocumentXml(xml: string): ParsedDocx {
-  const elements = findXmlTextElements(xml, 'w:t');
+interface ParagraphTextNode {
+  element: XmlTextElement;
+  start: number;
+  end: number;
+}
+
+interface ParagraphTextGroup {
+  paragraphIndex: number;
+  nodes: ParagraphTextNode[];
+  text: string;
+}
+
+interface NodeTextEdit {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+function collectParagraphEnds(xml: string): number[] {
   const paragraphEnds: number[] = [];
   for (const match of xml.matchAll(PARAGRAPH_END_PATTERN)) {
     if (match.index !== undefined) {
       paragraphEnds.push(match.index);
     }
   }
+  return paragraphEnds;
+}
+
+/**
+ * Groups `<w:t>` nodes by their enclosing paragraph and records each node's
+ * offset range in the concatenated paragraph text. Paragraph ends are enough
+ * to group nodes because WordprocessingML paragraphs are not nested.
+ */
+function collectParagraphGroups(xml: string): ParagraphTextGroup[] {
+  const elements = findXmlTextElements(xml, 'w:t');
+  const paragraphEnds = collectParagraphEnds(xml);
+  const groups = new Map<number, ParagraphTextGroup>();
+  let paragraphIndex = 0;
+
+  for (const element of elements) {
+    while (
+      paragraphIndex < paragraphEnds.length &&
+      (paragraphEnds[paragraphIndex] ?? Number.POSITIVE_INFINITY) < element.start
+    ) {
+      paragraphIndex += 1;
+    }
+    let group = groups.get(paragraphIndex);
+    if (group === undefined) {
+      group = { paragraphIndex, nodes: [], text: '' };
+      groups.set(paragraphIndex, group);
+    }
+    const start = group.text.length;
+    group.nodes.push({ element, start, end: start + element.text.length });
+    group.text += element.text;
+  }
+
+  return [...groups.values()];
+}
+
+/**
+ * Applies paragraph-relative edits to the mapped `<w:t>` nodes. A replacement
+ * that starts in one node is written completely into that node; any following
+ * node characters covered by the same edit are removed (the node remains in
+ * place so its run/style survives).
+ */
+function applyNodeEdits(
+  group: ParagraphTextGroup,
+  edits: readonly NodeTextEdit[],
+): string[] {
+  const results = group.nodes.map((node) => node.element.text);
+  let editIndex = 0;
+
+  for (let nodeIndex = 0; nodeIndex < group.nodes.length; nodeIndex += 1) {
+    const node = group.nodes[nodeIndex];
+    if (node === undefined) {
+      continue;
+    }
+    let position = node.start;
+    let output = '';
+
+    while (position < node.end) {
+      while (
+        editIndex < edits.length &&
+        (edits[editIndex]?.end ?? Number.POSITIVE_INFINITY) <= position
+      ) {
+        editIndex += 1;
+      }
+      const edit = edits[editIndex];
+      if (edit === undefined || edit.start >= node.end) {
+        output += group.text.slice(position, node.end);
+        position = node.end;
+        break;
+      }
+      if (edit.start > position) {
+        const next = Math.min(edit.start, node.end);
+        output += group.text.slice(position, next);
+        position = next;
+        continue;
+      }
+
+      // The edit starts at this point in the paragraph. The replacement belongs
+      // to this (first hit) node only; later covered nodes contribute nothing.
+      if (edit.start === position) {
+        output += edit.replacement;
+      }
+      position = Math.min(edit.end, node.end);
+      if (edit.end <= node.end) {
+        editIndex += 1;
+      }
+    }
+
+    results[nodeIndex] = output;
+  }
+
+  return results;
+}
+
+function firstHitNodeIndex(
+  group: ParagraphTextGroup,
+  start: number,
+): number {
+  for (const node of group.nodes) {
+    if (start < node.end) {
+      return node.element.index;
+    }
+  }
+  return group.nodes[group.nodes.length - 1]?.element.index ?? 0;
+}
+
+function parseDocumentXml(xml: string): ParsedDocx {
+  const elements = findXmlTextElements(xml, 'w:t');
+  const paragraphEnds = collectParagraphEnds(xml);
 
   let text = '';
   let paragraphIndex = 0;
@@ -141,11 +270,11 @@ export async function parseDocx(input: Uint8Array): Promise<ParsedDocx> {
 }
 
 /**
- * Redacts each `<w:t>` node in `word/document.xml` with the supplied policy
- * pack and vault. Every non-text byte of the document XML, including run
- * formatting, paragraph properties, tables and styles, is left untouched.
- * Bare substrings that happen to span multiple runs are intentionally not
- * merged, because merging would destroy run-level formatting on restoration.
+ * Redacts `word/document.xml` paragraph by paragraph. All `<w:t>` nodes in a
+ * paragraph are concatenated for matching, so an entity split over several runs
+ * is detected. Complete placeholders are written into the first hit node and
+ * later covered node fragments are cleared, preserving every run, paragraph and
+ * style element.
  */
 export async function redactDocx(
   input: Uint8Array,
@@ -155,14 +284,40 @@ export async function redactDocx(
 ): Promise<DocxRedactionResult> {
   const { zip, xml } = await loadDocument(input);
   const matches: DocxRedactionMatch[] = [];
+  const newTextByElementIndex = new Map<number, string>();
 
-  const rewritten = rewriteXmlTextElements(xml, 'w:t', (text, element) => {
-    const result = redactText(text, pack, vault, caseId);
-    for (const match of result.matches) {
-      matches.push({ ...match, nodeIndex: element.index });
+  for (const group of collectParagraphGroups(xml)) {
+    const result = redactText(group.text, pack, vault, caseId);
+    if (result.matches.length === 0) {
+      continue;
     }
-    return result.safeText;
-  });
+    const edits: NodeTextEdit[] = [...result.matches]
+      .sort((left, right) => left.start - right.start)
+      .map((match) => ({
+        start: match.start,
+        end: match.end,
+        replacement: match.placeholder,
+      }));
+    const updatedTexts = applyNodeEdits(group, edits);
+    for (let nodeIndex = 0; nodeIndex < group.nodes.length; nodeIndex += 1) {
+      const node = group.nodes[nodeIndex];
+      const updated = updatedTexts[nodeIndex];
+      if (node !== undefined && updated !== undefined && updated !== node.element.text) {
+        newTextByElementIndex.set(node.element.index, updated);
+      }
+    }
+    for (const match of result.matches) {
+      matches.push({
+        ...match,
+        nodeIndex: firstHitNodeIndex(group, match.start),
+        paragraphIndex: group.paragraphIndex,
+      });
+    }
+  }
+
+  const rewritten = rewriteXmlTextElements(xml, 'w:t', (text, element) =>
+    newTextByElementIndex.get(element.index) ?? text,
+  );
 
   let buffer: Buffer;
   if (rewritten.changed === 0) {
@@ -182,8 +337,9 @@ export async function redactDocx(
 }
 
 /**
- * Restores placeholders in every `<w:t>` node. No non-text XML is changed, so
- * the restored body keeps the original fonts, paragraphs, tables and styles.
+ * Restores complete placeholders paragraph by paragraph, including placeholders
+ * split across multiple `<w:t>` nodes. No non-text XML is changed, so the
+ * restored body keeps the original fonts, paragraphs, tables and styles.
  */
 export async function rehydrateDocx(
   input: Uint8Array,
@@ -191,9 +347,41 @@ export async function rehydrateDocx(
   caseId: string,
 ): Promise<DocxRehydrationResult> {
   const { zip, xml } = await loadDocument(input);
+  const newTextByElementIndex = new Map<number, string>();
 
-  const rewritten = rewriteXmlTextElements(xml, 'w:t', (text) =>
-    rehydrateText(text, vault, caseId),
+  for (const group of collectParagraphGroups(xml)) {
+    const edits: NodeTextEdit[] = [];
+    for (const match of group.text.matchAll(createPlaceholderRegex())) {
+      const start = match.index;
+      const token = match[0];
+      if (start === undefined) {
+        continue;
+      }
+      const original = vault.resolveToken(caseId, token);
+      if (original === undefined) {
+        continue;
+      }
+      edits.push({
+        start,
+        end: start + token.length,
+        replacement: original,
+      });
+    }
+    if (edits.length === 0) {
+      continue;
+    }
+    const updatedTexts = applyNodeEdits(group, edits);
+    for (let nodeIndex = 0; nodeIndex < group.nodes.length; nodeIndex += 1) {
+      const node = group.nodes[nodeIndex];
+      const updated = updatedTexts[nodeIndex];
+      if (node !== undefined && updated !== undefined && updated !== node.element.text) {
+        newTextByElementIndex.set(node.element.index, updated);
+      }
+    }
+  }
+
+  const rewritten = rewriteXmlTextElements(xml, 'w:t', (text, element) =>
+    newTextByElementIndex.get(element.index) ?? text,
   );
 
   let buffer: Buffer;

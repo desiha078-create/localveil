@@ -254,11 +254,11 @@ function createRequestHandler(
         ? engineOptions
         : { ...engineOptions, licenseKey: overrides.licenseKey },
     );
-  const licenseDataDir = resolve(options.dataDir ?? '.localveil');
+  const resolvedDataDir = resolve(options.dataDir ?? '.localveil');
 
   return (request, response) => {
     applySecurityHeaders(response);
-    void handleRequest(request, response, newEngine, licenseDataDir).catch(
+    void handleRequest(request, response, newEngine, resolvedDataDir).catch(
       (error: unknown) => {
         if (response.headersSent) {
           response.destroy();
@@ -283,7 +283,7 @@ async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
   newEngine: (overrides?: { licenseKey?: string }) => LocalVeilEngine,
-  licenseDataDir: string,
+  resolvedDataDir: string,
 ): Promise<void> {
   validateLocalRequest(request);
 
@@ -314,7 +314,12 @@ async function handleRequest(
     if (method !== 'GET') {
       throw new HttpError(405, 'Method not allowed');
     }
-    sendJson(response, 200, { ok: true, service: 'localveil-web', host: WORKBENCH_HOST });
+    sendJson(response, 200, {
+      ok: true,
+      service: 'localveil-web',
+      host: WORKBENCH_HOST,
+      dataDir: resolvedDataDir,
+    });
     return;
   }
 
@@ -324,6 +329,7 @@ async function handleRequest(
       sendJson(response, 200, {
         tier: engine.tier,
         license: engine.license,
+        dataDir: resolvedDataDir,
       });
       return;
     }
@@ -333,9 +339,9 @@ async function handleRequest(
       // Constructing an engine with this override performs offline Ed25519
       // signature, expiry and payload validation and throws on failure.
       newEngine({ licenseKey });
-      mkdirSync(licenseDataDir, { recursive: true });
+      mkdirSync(resolvedDataDir, { recursive: true });
       writeFileSync(
-        join(licenseDataDir, 'license.key'),
+        join(resolvedDataDir, 'license.key'),
         `${licenseKey}\n`,
         'utf8',
       );
@@ -343,6 +349,7 @@ async function handleRequest(
       sendJson(response, 200, {
         tier: active.tier,
         license: active.license,
+        dataDir: resolvedDataDir,
       });
       return;
     }

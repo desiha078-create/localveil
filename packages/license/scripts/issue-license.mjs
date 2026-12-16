@@ -1,29 +1,43 @@
 #!/usr/bin/env node
 /**
- * Local development/test license issuer.
+ * Local license issuer.
  *
- * This script reads a private key from a file or generates a fresh Ed25519
- * keypair. It is never imported by LocalVeil runtime code and never contains
- * an embedded private key.
+ * By default it reads the official production private key from outside the
+ * repository. It can also sign with an explicitly supplied private key or
+ * generate a fresh offline Ed25519 keypair for development and tests. The
+ * script is never imported by LocalVeil runtime code and never contains an
+ * embedded private key.
  */
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { signLicense } from '../dist/src/index.js';
 
-const USAGE = `LocalVeil license issuer (development / test only)
+const OFFICIAL_PRIVATE_KEY_PATH = join(
+  homedir(),
+  '.localveil-issuer',
+  'official-private.pem',
+);
+
+const USAGE = `LocalVeil license issuer
 
 Generate a fresh Ed25519 keypair:
   node packages/license/scripts/issue-license.mjs --generate-keypair <dir>
 
-Issue a license with an existing private key:
-  node packages/license/scripts/issue-license.mjs --private-key <private.pem> \\
+Issue a license:
+  node packages/license/scripts/issue-license.mjs \\
     --license-id <id> --tier <community|pro|team> --holder <name> --seats <n> \\
     [--issued-at <ISO>] [--expires-at <ISO>] [--features "docx,xlsx"] [--out <license.key>]
 
-The runtime verifies with the matching public key. Never ship private.pem.`;
+By default the official issuer private key is read from:
+  ${OFFICIAL_PRIVATE_KEY_PATH}
+
+Use --private-key <private.pem> to sign with a different test/development key.
+The runtime verifies with the matching public key. Never ship or commit a
+private key.`;
 
 function fail(message) {
   console.error(`Error: ${message}`);
@@ -51,8 +65,14 @@ function generateKeypair(directory) {
 }
 
 function issueLicense(values) {
-  if (typeof values['private-key'] !== 'string' || values['private-key'].length === 0) {
-    throw new Error('--private-key <private.pem> is required when issuing');
+  const privateKeyPath =
+    typeof values['private-key'] === 'string' && values['private-key'].length > 0
+      ? resolve(values['private-key'])
+      : OFFICIAL_PRIVATE_KEY_PATH;
+  if (!existsSync(privateKeyPath)) {
+    throw new Error(
+      `Private key not found: ${privateKeyPath}. Use --private-key <private.pem> or --generate-keypair <dir> for a test keypair.`,
+    );
   }
   const licenseId = values['license-id'];
   const tier = values.tier;
@@ -86,7 +106,7 @@ function issueLicense(values) {
           .filter((feature) => feature.length > 0)
       : [];
 
-  const privateKeyPem = readFileSync(resolve(values['private-key']), 'utf8');
+  const privateKeyPem = readFileSync(privateKeyPath, 'utf8');
   const licenseKey = signLicense(
     {
       licenseId,

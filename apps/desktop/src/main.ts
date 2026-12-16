@@ -125,6 +125,7 @@ async function createWindow(): Promise<void> {
       height: 900,
       show: false,
       autoHideMenuBar: true,
+      icon: join(__dirname, 'icon.png'),
       title: 'LocalVeil',
       webPreferences: {
         contextIsolation: true,

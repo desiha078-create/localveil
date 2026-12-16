@@ -35,6 +35,7 @@ import {
 } from '@localveil/license';
 import { askOpenAiCompatible } from '@localveil/llm-bridge';
 import {
+  extractPdfText,
   flattenXlsxText,
   parseDocx,
   parseText,
@@ -70,7 +71,7 @@ import {
 const FINANCE_HEADER_ROW = 1;
 const FINANCE_DATA_START_ROW = 2;
 
-export type DocumentKind = 'text' | 'docx' | 'xlsx';
+export type DocumentKind = 'text' | 'docx' | 'xlsx' | 'pdf';
 
 export interface LocalVeilEngineOptions {
   /** LocalVeil data directory; defaults to `.localveil` under the cwd. */
@@ -250,6 +251,9 @@ export function detectDocumentKind(fileName: string): DocumentKind {
   if (extension === '.xlsx') {
     return 'xlsx';
   }
+  if (extension === '.pdf') {
+    return 'pdf';
+  }
   return 'text';
 }
 
@@ -261,6 +265,9 @@ export function mimeTypeForFileName(fileName: string): string {
       return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     case '.md':
       return 'text/markdown; charset=utf-8';
+    case '.pdf':
+      // PDFs are read-only inputs; the redacted/restored download is UTF-8 text.
+      return 'text/plain; charset=utf-8';
     default:
       return 'text/plain; charset=utf-8';
   }
@@ -275,6 +282,9 @@ export function suggestOutputFileName(
   label: 'redacted' | 'restored',
 ): string {
   const parsed = parsePath(fileName);
+  if (parsed.ext.toLowerCase() === '.pdf') {
+    return `${parsed.name}.${label}.txt`;
+  }
   return `${parsed.name}.${label}${parsed.ext}`;
 }
 
@@ -514,6 +524,15 @@ export class LocalVeilEngine {
       if (gateVerdict.passed) {
         outputBuffer = redacted.buffer;
       }
+    } else if (kind === 'pdf') {
+      const extracted = await extractPdfText(input);
+      const redacted = redactText(extracted, pack, vault, caseId);
+      safeText = redacted.safeText;
+      redactionMatches = redacted.matches;
+      gateVerdict = gate.verifyOutbound(safeText, vault, pack);
+      if (gateVerdict.passed) {
+        outputBuffer = Buffer.from(safeText, 'utf8');
+      }
     } else {
       let redacted: XlsxRedactionResult;
       if (packName === 'finance' && amountColumnSelectors.length > 0) {
@@ -648,6 +667,13 @@ export class LocalVeilEngine {
       outputBuffer = restored.buffer;
       preview = restored.text;
       unresolvedPlaceholders = restored.unresolvedPlaceholders;
+    } else if (kind === 'pdf') {
+      const extracted = await extractPdfText(input);
+      entityCounts = countPlaceholders(extracted);
+      const restoredText = rehydrateText(extracted, vault, caseId);
+      outputBuffer = Buffer.from(restoredText, 'utf8');
+      preview = restoredText;
+      unresolvedPlaceholders = collectUnresolvedPlaceholders(restoredText);
     } else {
       const inputWorkbook = await parseXlsx(input);
       entityCounts = countPlaceholders(flattenXlsxText(inputWorkbook));
@@ -756,6 +782,8 @@ export class LocalVeilEngine {
       documentText = parseText(input, { fileName }).text;
     } else if (kind === 'docx') {
       documentText = (await parseDocx(input)).text;
+    } else if (kind === 'pdf') {
+      documentText = await extractPdfText(input);
     } else {
       documentText = flattenXlsxText(await parseXlsx(input));
     }

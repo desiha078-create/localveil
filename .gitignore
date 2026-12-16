@@ -4,6 +4,8 @@ dist/
 .localveil/
 apps/desktop/release/
 apps/desktop/dist-test/
+# Never commit private keys, public-key overrides, or signing material.
+*.pem
 
 # Local test / tooling artefacts
 *.jsonl.tmp

@@ -69,10 +69,9 @@ test('changing community to team or modifying any signature character fails veri
     assert.equal(result.reason, 'signature');
   }
 
-  const lastCharacter = signaturePart.at(-1);
-  assert.ok(lastCharacter !== undefined);
-  const replacement = lastCharacter === 'A' ? 'B' : 'A';
-  const alteredSignature = `${signaturePart.slice(0, -1)}${replacement}`;
+  const alteredBytes = Buffer.from(signaturePart, 'base64url');
+  alteredBytes[0] = (alteredBytes[0] ?? 0) ^ 0xff;
+  const alteredSignature = alteredBytes.toString('base64url');
   const signatureResult = verifyLicense(
     `${prefix}.${payloadPart}.${alteredSignature}`,
     publicKeyPem,

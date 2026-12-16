@@ -222,3 +222,111 @@ test('DOCX parse → redact → gate → AI edit/comment → restore → reparse
     );
   }
 });
+
+test('DOCX redacts a company name and identity number split across 2–3 runs and restores them losslessly', async () => {
+  const wordNamespace =
+    'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="${wordNamespace}">
+  <w:body>
+    <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>北京星辰</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>科技</w:t></w:r><w:r><w:t>有限公司</w:t></w:r></w:p>
+    <w:p><w:r><w:t>身份证号：110105</w:t></w:r><w:r><w:rPr><w:color w:val="1F4E79"/></w:rPr><w:t>194912</w:t></w:r><w:r><w:t>31002X</w:t></w:r></w:p>
+    <w:sectPr/>
+  </w:body>
+</w:document>`;
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+  const relationships = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', contentTypes);
+  zip.file('_rels/.rels', relationships);
+  zip.file('word/document.xml', documentXml);
+  const input = await zip.generateAsync({
+    type: 'nodebuffer',
+    compression: 'DEFLATE',
+  });
+
+  const pack: PolicyPack = {
+    id: 'parser-docx-cross-run-pack',
+    name: 'Parser DOCX Cross-Run Pack',
+    kind: 'legal',
+    rules: [
+      {
+        id: 'cross-run-org',
+        category: 'ORG',
+        pattern: /北京星辰科技有限公司/g,
+      },
+      {
+        id: 'cross-run-id',
+        category: 'GOV_ID',
+        pattern: /11010519491231002X/g,
+      },
+    ],
+    forbiddenLeakPatterns: [
+      /北京星辰科技有限公司/g,
+      /11010519491231002X/g,
+    ],
+  };
+  const caseId = 'case-docx-cross-run';
+  const vault = new InMemoryVaultStore();
+  const gate = new ZeroLeakInvariantGate();
+
+  const original = await parseDocx(input);
+  assert.equal(
+    original.text,
+    '北京星辰科技有限公司\n身份证号：11010519491231002X\n',
+  );
+
+  const redacted = await redactDocx(input, pack, vault, caseId);
+  assert.equal(redacted.matches.length, 2);
+  assert.equal(redacted.matches[0]?.nodeIndex, 0);
+  assert.equal(redacted.matches[0]?.paragraphIndex, 0);
+  assert.equal(redacted.matches[1]?.nodeIndex, 3);
+  assert.equal(redacted.matches[1]?.paragraphIndex, 1);
+  assert.equal(
+    redacted.safeText,
+    '[ORG_A]\n身份证号：[GOV_ID_1]\n',
+  );
+  assert.equal(redacted.safeText.includes('北京星辰科技有限公司'), false);
+  assert.equal(redacted.safeText.includes('11010519491231002X'), false);
+  const redactedParsed = await parseDocx(redacted.buffer);
+  assert.deepEqual(
+    redactedParsed.textNodes.map((node) => node.text),
+    ['[ORG_A]', '', '', '身份证号：[GOV_ID_1]', '', ''],
+  );
+  assert.equal(
+    gate.verifyOutbound(redacted.safeText, vault, pack).passed,
+    true,
+  );
+
+  const redactedZip = await JSZip.loadAsync(redacted.buffer);
+  const redactedXml = await redactedZip.file('word/document.xml')?.async('string');
+  assert.ok(redactedXml);
+  assert.ok(redactedXml.includes('<w:rPr><w:b/></w:rPr><w:t>[ORG_A]</w:t>'));
+  assert.ok(redactedXml.includes('<w:rPr><w:i/></w:rPr><w:t></w:t>'));
+  assert.ok(
+    redactedXml.includes(
+      '<w:rPr><w:color w:val="1F4E79"/></w:rPr><w:t></w:t>',
+    ),
+  );
+  assert.equal(redactedXml.includes('北京星辰'), false);
+  assert.equal(redactedXml.includes('11010519491231002X'), false);
+
+  const restored = await rehydrateDocx(redacted.buffer, vault, caseId);
+  assert.deepEqual(restored.unresolvedPlaceholders, []);
+  assert.equal(restored.text, original.text);
+  assert.equal(restored.parsed.textNodes[0]?.text, '北京星辰科技有限公司');
+  assert.equal(restored.parsed.textNodes[1]?.text, '');
+  assert.equal(restored.parsed.textNodes[2]?.text, '');
+  assert.equal(
+    restored.parsed.textNodes[3]?.text,
+    '身份证号：11010519491231002X',
+  );
+});

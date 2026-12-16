@@ -22,7 +22,8 @@ import { parseDocx, parseXlsx } from '@localveil/parsers';
 
 import {
   buildCliDocxFixture,
-  buildCliSplitEmailDocxFixture,
+  buildCliGateBlockDocxFixture,
+  buildCliPdfFixture,
   buildCliXlsxFixture,
 } from './fixtures.js';
 
@@ -261,6 +262,74 @@ test('CLI redact/rehydrate persists a .txt case across processes and audit verif
   assert.equal(reportJson.stdout.includes(rawText), false);
 });
 
+test('CLI redact extracts PDF text, gates it, and writes a .txt output', (t) => {
+  const cwd = makeWorkingDirectory(t);
+  activateCliLicense(cwd);
+  const rawText =
+    'PDF contract contact alice@example.com key sk-live-cli-pdf-1234567890';
+  writeFileSync(join(cwd, 'contract.pdf'), buildCliPdfFixture(rawText));
+
+  const result = runCli(
+    [
+      'redact',
+      'contract.pdf',
+      '--pack',
+      'dev',
+      '--case',
+      'cli-pdf-redact-case',
+    ],
+    cwd,
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /gate: PASS/);
+  assert.match(result.stdout, /output: .*contract\.redacted\.txt/);
+  const outputPath = join(cwd, 'contract.redacted.txt');
+  assert.equal(existsSync(outputPath), true);
+  const safeText = readFileSync(outputPath, 'utf8');
+  assert.equal(safeText.includes('alice@example.com'), false);
+  assert.equal(safeText.includes('sk-live-cli-pdf-1234567890'), false);
+  assert.ok(safeText.includes('[NET_ADDR_1]'));
+  assert.ok(safeText.includes('[SECRET_1]'));
+  assert.equal(existsSync(join(cwd, 'contract.redacted.pdf')), false);
+});
+
+test('CLI ask extracts PDF text, sends only gated content, and restores the answer', async (t) => {
+  const cwd = makeWorkingDirectory(t);
+  activateCliLicense(cwd);
+  const mock = await startCliMockModel(t, 'PDF review: [NET_ADDR_1]');
+  writeFileSync(
+    join(cwd, 'contract.pdf'),
+    buildCliPdfFixture('PDF contact alice@example.com'),
+  );
+
+  const result = await runCliAsync(
+    [
+      'ask',
+      'contract.pdf',
+      '--pack',
+      'dev',
+      '--case',
+      'cli-pdf-ask-case',
+      '--prompt',
+      '请审查 PDF 风险',
+      '--endpoint',
+      mock.endpoint,
+      '--model',
+      'qwen2.5',
+    ],
+    cwd,
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'PDF review: alice@example.com');
+  assert.equal(result.stderr, '');
+  assert.equal(mock.capture.count, 1);
+  const body = mock.capture.bodies[0];
+  assert.ok(body);
+  assert.equal(body.includes('alice@example.com'), false);
+  assert.ok(body.includes('[NET_ADDR_1]'));
+  assert.ok(body.includes('PDF contact'));
+});
+
 test('CLI redact/rehydrate restores a DOCX contract without losing text', async (t) => {
   const cwd = makeWorkingDirectory(t);
   activateCliLicense(cwd);
@@ -461,7 +530,7 @@ test('CLI pipe redacts stdin and preserves the text without any extra stdout noi
 test('CLI gate block exits non-zero, writes no output file, and prints only masked summaries', async (t) => {
   const cwd = makeWorkingDirectory(t);
   activateCliLicense(cwd);
-  const input = await buildCliSplitEmailDocxFixture();
+  const input = await buildCliGateBlockDocxFixture();
   writeFileSync(join(cwd, 'split.docx'), input);
 
   const result = runCli(
@@ -482,13 +551,12 @@ test('CLI gate block exits non-zero, writes no output file, and prints only mask
   assert.match(result.stderr, /gate: BLOCKED/);
   assert.match(result.stderr, /FORBIDDEN_LEAK_PATTERN/);
   assert.match(result.stderr, /snippet=.*\*/);
-  assert.equal(result.stderr.includes('alice@example.com'), false);
-  assert.equal(result.stderr.includes('alice@example.'), false);
+  assert.equal(result.stderr.includes('11010519491231002X'), false);
   assert.equal(existsSync(join(cwd, 'blocked.redacted.docx')), false);
 
   const auditPath = join(cwd, '.localveil', 'audit.jsonl');
   const auditText = readFileSync(auditPath, 'utf8');
-  assert.equal(auditText.includes('alice@example.com'), false);
+  assert.equal(auditText.includes('11010519491231002X'), false);
   const entries = readFileSync(auditPath, 'utf8')
     .trimEnd()
     .split(/\r?\n/)

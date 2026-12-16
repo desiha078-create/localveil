@@ -63,6 +63,44 @@ function activateTeamLicense(dataDir: string): void {
   );
 }
 
+function escapePdfText(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+function buildMinimalPdf(text: string): Buffer {
+  const stream = [
+    'BT',
+    '/F1 12 Tf',
+    '72 720 Td',
+    `(${escapePdfText(text)}) Tj`,
+    'ET',
+  ].join('\n');
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${Buffer.byteLength(stream, 'utf8')} >>\nstream\n${stream}\nendstream`,
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  for (let index = 0; index < objects.length; index += 1) {
+    offsets.push(Buffer.byteLength(pdf, 'utf8'));
+    pdf += `${index + 1} 0 obj\n${objects[index]}\nendobj\n`;
+  }
+  const xrefOffset = Buffer.byteLength(pdf, 'utf8');
+  pdf += `xref\n0 ${objects.length + 1}\n`;
+  pdf += '0000000000 65535 f \n';
+  for (const offset of offsets) {
+    pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf +=
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\n` +
+    `startxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, 'utf8');
+}
+
 test('the standalone CJS server bundle serves health and persists into the supplied dataDir', async (t) => {
   assert.equal(existsSync(bundlePath), true, 'desktop server bundle must be built first');
   const dataDir = makeDataDirectory(t);
@@ -95,9 +133,11 @@ test('the standalone CJS server bundle serves health and persists into the suppl
     const health = (await healthResponse.json()) as {
       ok: boolean;
       host: string;
+      dataDir: string;
     };
     assert.equal(health.ok, true);
     assert.equal(health.host, '127.0.0.1');
+    assert.equal(health.dataDir, dataDir);
 
     const redactResponse = await fetch(`${server.url}/api/redact`, {
       method: 'POST',
@@ -135,6 +175,48 @@ test('the standalone CJS server bundle serves health and persists into the suppl
     assert.equal(auditEntries.length, 1);
     assert.equal(auditEntries[0]?.caseId, caseId);
     assert.equal(auditEntries[0]?.gatePassed, true);
+  } finally {
+    await server.close();
+  }
+});
+
+test('the bundled server extracts and redacts PDF text without a worker script path', async (t) => {
+  const dataDir = makeDataDirectory(t);
+  activateTeamLicense(dataDir);
+  const bundle = require(bundlePath) as DesktopServerBundle;
+  const server = await bundle.startDesktopServer({ dataDir, port: 0 });
+  try {
+    const pdf = buildMinimalPdf(
+      'contact alice@example.com with key sk-live-bundled-pdf-1234567890',
+    );
+    const response = await fetch(`${server.url}/api/redact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'bundled.pdf',
+        contentBase64: pdf.toString('base64'),
+        pack: 'dev',
+        caseId: 'desktop-pdf-bundle-case',
+      }),
+    });
+    assert.equal(response.status, 200);
+    const redacted = (await response.json()) as {
+      kind: string;
+      gatePassed: boolean;
+      outputFileName: string;
+      mimeType: string;
+      outputBase64: string | null;
+    };
+    assert.equal(redacted.kind, 'pdf');
+    assert.equal(redacted.gatePassed, true);
+    assert.equal(redacted.outputFileName, 'bundled.redacted.txt');
+    assert.equal(redacted.mimeType, 'text/plain; charset=utf-8');
+    assert.ok(redacted.outputBase64);
+    const text = Buffer.from(redacted.outputBase64, 'base64').toString('utf8');
+    assert.equal(text.includes('alice@example.com'), false);
+    assert.equal(text.includes('sk-live-bundled-pdf-1234567890'), false);
+    assert.ok(text.includes('[NET_ADDR_1]'));
+    assert.ok(text.includes('[SECRET_1]'));
   } finally {
     await server.close();
   }

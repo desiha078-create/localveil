@@ -10,6 +10,9 @@ import {
   isLicenseTier,
   type LicenseTier,
 } from './entitlements.js';
+import {
+  OFFICIAL_LICENSE_PUBLIC_KEY_PEM,
+} from './official-public-key.js';
 
 export interface LicensePayload {
   licenseId: string;
@@ -53,14 +56,10 @@ export interface VerifyLicenseOptions {
 export const LICENSE_KEY_PREFIX = 'LV1';
 
 /**
- * Default trust anchor. Replace this with the production vendor public key
- * (or configure LOCALVEIL_LICENSE_PUBLIC_KEY / license-public.pem) before
- * distributing. Only the public key belongs in runtime code.
+ * Default production trust anchor. The matching private key lives outside the
+ * repository and is used only by the local issuance script.
  */
-export const DEFAULT_LICENSE_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAkojhpBxNxdRfkExaT1y0fOhjRaomodvtA17w2fhPTjk=
------END PUBLIC KEY-----
-`;
+export const DEFAULT_LICENSE_PUBLIC_KEY_PEM = OFFICIAL_LICENSE_PUBLIC_KEY_PEM;
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
@@ -192,11 +191,11 @@ function resolveNow(now: VerifyLicenseOptions['now']): number {
 /**
  * Verifies the Ed25519 signature, payload schema and validity window of a
  * license key. The public key is a trust anchor and must come from a trusted
- * local configuration.
+ * local configuration; omitting it uses the fixed official trust anchor.
  */
 export function verifyLicense(
   licenseKey: string,
-  publicKeyPem: string,
+  publicKeyPem: string = DEFAULT_LICENSE_PUBLIC_KEY_PEM,
   options: VerifyLicenseOptions = {},
 ): LicenseVerificationResult {
   if (typeof publicKeyPem !== 'string' || publicKeyPem.trim().length === 0) {
