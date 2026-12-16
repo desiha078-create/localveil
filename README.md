@@ -248,8 +248,11 @@ npm exec --workspace localveil -- veil serve --port 4173
 `veil serve` (and `startWorkbenchServer`) hard-codes the listen address to
 `127.0.0.1`; there is no option to bind `0.0.0.0`. Requests with a non-loopback
 `Host` or `Origin` are rejected. The page is a single embedded HTML/CSS/JS
-document with no external assets, so it works offline. It exposes:
+document with no external assets, so it works offline. The refreshed workbench
+uses a three-step workflow, light/dark themes, an authorization panel and an
+audit drawer with compliance report export. It exposes:
 
+- `GET /api/license`, `POST /api/license` — read current tier/license, or verify and persist `{ licenseKey }` to `<dataDir>/license.key`
 - `POST /api/redact` — `{ fileName, text | contentBase64, pack, caseId, partyNames?, amountColumns? }`
 - `POST /api/rehydrate` — `{ fileName, text | contentBase64, pack, caseId }`
 - `POST /api/ask` — `{ fileName, text | contentBase64, pack, caseId, prompt, endpoint, model, apiKey?, partyNames? }`

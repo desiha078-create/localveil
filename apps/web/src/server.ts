@@ -4,8 +4,9 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import { basename } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 import {
   InvalidLicenseError,
@@ -247,33 +248,42 @@ function createRequestHandler(
     engineOptions.policyPath = options.policyPath;
   }
 
-  const newEngine = (): LocalVeilEngine => new LocalVeilEngine(engineOptions);
+  const newEngine = (overrides?: { licenseKey?: string }): LocalVeilEngine =>
+    new LocalVeilEngine(
+      overrides?.licenseKey === undefined
+        ? engineOptions
+        : { ...engineOptions, licenseKey: overrides.licenseKey },
+    );
+  const licenseDataDir = resolve(options.dataDir ?? '.localveil');
 
   return (request, response) => {
     applySecurityHeaders(response);
-    void handleRequest(request, response, newEngine).catch((error: unknown) => {
-      if (response.headersSent) {
-        response.destroy();
-        return;
-      }
-      const status =
-        error instanceof HttpError
-          ? error.status
-          : error instanceof LicenseRequiredError ||
-              error instanceof InvalidLicenseError
-            ? 403
-            : 500;
-      const message =
-        error instanceof Error ? error.message : 'Internal server error';
-      sendJson(response, status, { error: message });
-    });
+    void handleRequest(request, response, newEngine, licenseDataDir).catch(
+      (error: unknown) => {
+        if (response.headersSent) {
+          response.destroy();
+          return;
+        }
+        const status =
+          error instanceof HttpError
+            ? error.status
+            : error instanceof LicenseRequiredError ||
+                error instanceof InvalidLicenseError
+              ? 403
+              : 500;
+        const message =
+          error instanceof Error ? error.message : 'Internal server error';
+        sendJson(response, status, { error: message });
+      },
+    );
   };
 }
 
 async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
-  newEngine: () => LocalVeilEngine,
+  newEngine: (overrides?: { licenseKey?: string }) => LocalVeilEngine,
+  licenseDataDir: string,
 ): Promise<void> {
   validateLocalRequest(request);
 
@@ -306,6 +316,37 @@ async function handleRequest(
     }
     sendJson(response, 200, { ok: true, service: 'localveil-web', host: WORKBENCH_HOST });
     return;
+  }
+
+  if (pathname === '/api/license') {
+    if (method === 'GET') {
+      const engine = newEngine();
+      sendJson(response, 200, {
+        tier: engine.tier,
+        license: engine.license,
+      });
+      return;
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody(request);
+      const licenseKey = requireString(body, 'licenseKey');
+      // Constructing an engine with this override performs offline Ed25519
+      // signature, expiry and payload validation and throws on failure.
+      newEngine({ licenseKey });
+      mkdirSync(licenseDataDir, { recursive: true });
+      writeFileSync(
+        join(licenseDataDir, 'license.key'),
+        `${licenseKey}\n`,
+        'utf8',
+      );
+      const active = newEngine();
+      sendJson(response, 200, {
+        tier: active.tier,
+        license: active.license,
+      });
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
   }
 
   if (pathname === '/api/audit') {
