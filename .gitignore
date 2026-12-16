@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.db
+
+# Local test / tooling artefacts
+*.jsonl.tmp
+.DS_Store
+Thumbs.db
