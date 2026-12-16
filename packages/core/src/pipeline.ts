@@ -69,8 +69,10 @@ export class GateBlockedError extends Error {
 }
 
 /**
- * Applies every policy rule to the raw text, resolves overlaps by earliest
- * start and then longest match, and replaces winners with vault placeholders.
+ * Applies every policy rule to the raw text and replaces winners with vault
+ * placeholders. Overlapping candidates are resolved by rule priority first
+ * (higher wins), then earliest start, longest match and finally declaration
+ * order.
  */
 export function redactText(
   rawText: string,
@@ -88,6 +90,7 @@ export function redactText(
     original: string;
     category: RedactionMatch['category'];
     ruleIndex: number;
+    priority: number;
   }
 
   const candidates: Candidate[] = [];
@@ -103,26 +106,35 @@ export function redactText(
         original: match.value,
         category: rule.category,
         ruleIndex,
+        priority: rule.priority ?? 0,
       });
     }
   }
 
   candidates.sort(
     (left, right) =>
+      right.priority - left.priority ||
       left.start - right.start ||
       right.end - right.start - (left.end - left.start) ||
       left.ruleIndex - right.ruleIndex,
   );
 
   const selected: Candidate[] = [];
-  let cursor = 0;
   for (const candidate of candidates) {
-    if (candidate.start < cursor) {
+    const overlaps = selected.some(
+      (winner) => candidate.start < winner.end && winner.start < candidate.end,
+    );
+    if (overlaps) {
       continue;
     }
     selected.push(candidate);
-    cursor = candidate.end;
   }
+  selected.sort(
+    (left, right) =>
+      left.start - right.start ||
+      right.end - right.start - (left.end - left.start) ||
+      left.ruleIndex - right.ruleIndex,
+  );
 
   const matches: RedactionMatch[] = [];
   const pieces: string[] = [];

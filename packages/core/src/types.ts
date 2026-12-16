@@ -49,6 +49,12 @@ export interface PolicyRule {
   id: string;
   category: EntityCategory;
   pattern: RegExp;
+  /**
+   * Higher-priority rules claim their text before lower-priority rules when
+   * matches overlap. Defaults to 0. This lets an explicit list of party names
+   * win over a broader suffix-based organisation pattern.
+   */
+  priority?: number;
   description?: string;
 }
 
