@@ -1,0 +1,32 @@
+{
+  "name": "@localveil/web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Offline-ready local-only web workbench for LocalVeil.",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@localveil/engine": "0.1.0"
+  },
+  "devDependencies": {
+    "@localveil/parsers": "0.1.0",
+    "@types/node": "^24.19.5",
+    "jszip": "^3.10.2",
+    "typescript": "5.9.3"
+  }
+}

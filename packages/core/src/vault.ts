@@ -258,6 +258,58 @@ export class InMemoryVaultStore implements VaultStore {
     return removed;
   }
 
+  /**
+   * Number of placeholders currently held for a case. Protected helper for
+   * persistent subclasses that need to know whether an operation changed it.
+   */
+  protected mappingCount(caseId: string): number {
+    return this.cases.get(caseId)?.byPlaceholder.size ?? 0;
+  }
+
+  /**
+   * Rehydrates an already-encrypted set of mappings, for example after loading
+   * an authenticated encrypted vault file. Every `originalCipher` is validated
+   * with this store's key before it becomes resolvable.
+   */
+  protected loadCaseMappings(
+    caseId: string,
+    entries: readonly MappingEntry[],
+  ): void {
+    assertNonEmptyString(caseId, 'caseId');
+    const state = defaultCaseState();
+
+    for (const loaded of entries) {
+      if (loaded.caseId !== caseId) {
+        throw new Error('Vault mapping belongs to a different case');
+      }
+      assertCategory(loaded.category);
+      assertNonEmptyString(loaded.placeholder, 'placeholder');
+      assertNonEmptyString(loaded.originalCipher, 'originalCipher');
+      if (!PLACEHOLDER_EXACT.test(loaded.placeholder)) {
+        throw new Error('Invalid placeholder stored in vault');
+      }
+      if (state.byPlaceholder.has(loaded.placeholder)) {
+        throw new Error('Duplicate placeholder stored in vault');
+      }
+
+      const entry: MappingEntry = Object.freeze({
+        caseId,
+        category: loaded.category,
+        placeholder: loaded.placeholder,
+        originalCipher: loaded.originalCipher,
+      });
+      const original = this.decryptEntry(entry);
+      const fingerprint = this.fingerprint(caseId, entry.category, original);
+      if (state.byFingerprint.has(fingerprint)) {
+        throw new Error('Duplicate original stored in vault');
+      }
+      state.byFingerprint.set(fingerprint, entry);
+      state.byPlaceholder.set(entry.placeholder, entry);
+    }
+
+    this.cases.set(caseId, state);
+  }
+
   private fingerprint(
     caseId: string,
     category: EntityCategory,

@@ -54,8 +54,15 @@ export interface XlsxAmountOptions {
    * Columns to scale. A number is a 1-based column index, an uppercase
    * 1-3-letter string (`D`, `AB`) is an Excel column letter, and any other
    * string is looked up in the header row (case-insensitively).
+   * Required unless `resolvedColumnsBySheet` is supplied.
    */
-  columns: readonly (string | number)[];
+  columns?: readonly (string | number)[];
+  /**
+   * Pre-resolved 1-based columns per worksheet. When present this bypasses
+   * header lookup and takes precedence over `columns`, which lets persisted
+   * scaling profiles restore workbooks even if their header text was redacted.
+   */
+  resolvedColumnsBySheet?: Readonly<Record<string, readonly number[]>>;
   scaler: NumericScaler;
   context: ScaleContext;
   sheetNames?: readonly string[];
@@ -515,10 +522,6 @@ function resolveAmountConfig(
   workbook: ParsedXlsxWorkbook,
   options: XlsxAmountOptions,
 ): AmountConfig {
-  if (!Array.isArray(options.columns) || options.columns.length === 0) {
-    throw new TypeError('amount options require at least one column selector');
-  }
-
   const headerRow = options.headerRow ?? 1;
   if (!Number.isInteger(headerRow) || headerRow < 0) {
     throw new RangeError('headerRow must be a non-negative integer');
@@ -530,6 +533,50 @@ function resolveAmountConfig(
   }
   if (headerRow > 0 && dataStartRow <= headerRow) {
     throw new RangeError('dataStartRow must be after the header row');
+  }
+
+  if (options.resolvedColumnsBySheet !== undefined) {
+    if (typeof options.resolvedColumnsBySheet !== 'object' || options.resolvedColumnsBySheet === null) {
+      throw new TypeError('resolvedColumnsBySheet must be an object keyed by worksheet name');
+    }
+    const resolved = options.resolvedColumnsBySheet;
+    if (options.sheetNames !== undefined && !Array.isArray(options.sheetNames)) {
+      throw new TypeError('sheetNames must be an array of worksheet names');
+    }
+    const targetSheetNames =
+      options.sheetNames === undefined
+        ? Object.keys(resolved)
+        : [...new Set(options.sheetNames)];
+    if (targetSheetNames.length === 0) {
+      throw new Error('At least one target worksheet is required');
+    }
+    const sheetColumns = new Map<string, number[]>();
+    for (const sheetName of targetSheetNames) {
+      if (!workbook.sheets.some((sheet) => sheet.name === sheetName)) {
+        throw new Error(`Unknown worksheet: ${sheetName}`);
+      }
+      const columns = resolved[sheetName] ?? [];
+      if (
+        !Array.isArray(columns) ||
+        !columns.every(
+          (column) =>
+            typeof column === 'number' &&
+            Number.isInteger(column) &&
+            column >= 1,
+        )
+      ) {
+        throw new RangeError('Resolved worksheet columns must be positive integers');
+      }
+      sheetColumns.set(
+        sheetName,
+        [...new Set(columns)].sort((left, right) => left - right),
+      );
+    }
+    return { sheetColumns, dataStartRow };
+  }
+
+  if (!Array.isArray(options.columns) || options.columns.length === 0) {
+    throw new TypeError('amount options require at least one column selector');
   }
 
   if (options.sheetNames !== undefined && !Array.isArray(options.sheetNames)) {
