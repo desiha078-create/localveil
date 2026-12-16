@@ -1,0 +1,21 @@
+appId: com.localveil.desktop
+productName: LocalVeil
+asar: true
+npmRebuild: false
+forceCodeSigning: false
+directories:
+  output: release
+files:
+  - dist/**
+win:
+  target:
+    - nsis
+    - portable
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+mac:
+  target:
+    - dmg
+  identity: null

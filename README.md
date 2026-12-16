@@ -9,7 +9,8 @@ Week 2 added three industry policy packs (development, legal, finance) and
 lossless text / Word / Excel parsers. Week 3 adds an encrypted on-disk vault,
 the `veil` CLI and a local-only web workbench. Week 4 adds offline Ed25519
 licensing and tier entitlements, team policy locking, structured compliance
-reports, and a gate-enforced OpenAI-compatible AI bridge.
+reports, and a gate-enforced OpenAI-compatible AI bridge. Week 5 adds the
+minimal Electron desktop shell and its standalone esbuild server bundle.
 
 ## Workspace
 
@@ -39,7 +40,8 @@ localveil/
 │  └─ engine/                   # @localveil/engine shared CLI/web workflow
 └─ apps/
    ├─ cli/                      # package "localveil", bin "veil"
-   └─ web/                      # @localveil/web local-only HTTP workbench
+   ├─ web/                      # @localveil/web local-only HTTP workbench
+   └─ desktop/                  # @localveil/desktop Electron shell + server bundle
 ```
 
 ## Commands
@@ -54,7 +56,7 @@ npm test
 The root `typecheck` command builds all packages in dependency order before
 running `tsc --noEmit` in each workspace, so a clean checkout works without a
 stale `dist` directory. Build order is core → packs → parsers → license →
-llm-bridge → engine → web → CLI.
+llm-bridge → engine → web → CLI → desktop.
 
 `@localveil/core` has no runtime dependencies. Hashing/encryption and tests in
 core use only Node built-ins (`node:crypto`, `node:test`, `node:assert/strict`);
@@ -253,6 +255,38 @@ document with no external assets, so it works offline. It exposes:
 - `POST /api/ask` — `{ fileName, text | contentBase64, pack, caseId, prompt, endpoint, model, apiKey?, partyNames? }`
 - `GET /api/audit`, `GET /api/audit/verify` — list entries / verify the hash chain
 - `GET /api/audit/report?case=&format=markdown|json` — team-only compliance report
+
+## Desktop shell
+
+`apps/desktop` is a minimal Electron shell around the existing local web
+workbench; it does not change the workbench UI. Its esbuild script bundles the
+web server and every workspace dependency into `dist/server.cjs`, a single
+CommonJS file that exports `startDesktopServer({ dataDir, port? })` and returns
+`{ url, port, close() }`. `port` defaults to `0`, so Electron always receives an
+OS-assigned `127.0.0.1` port.
+
+```bash
+npm run build
+npm test --workspace @localveil/desktop
+npm run start --workspace @localveil/desktop
+
+npm run pack:dir --workspace @localveil/desktop    # unpacked directory, fastest packaging check
+npm run dist:win --workspace @localveil/desktop    # NSIS installer + portable exe
+```
+
+Runtime data is redirected to
+`path.join(app.getPath('userData'), 'localveil-data')`, so installing under a
+read-only location such as `Program Files` does not prevent the vault, master
+key or audit log from being written. The shell enables a single-instance lock
+and focuses the existing window on a second launch. BrowserWindow uses
+`autoHideMenuBar`, `contextIsolation: true`, `nodeIntegration: false` and
+`sandbox: true`; `will-navigate` is limited to the exact local server origin
+and `setWindowOpenHandler` denies all new windows. The server is closed both on
+window close and during `before-quit`.
+
+`electron-builder` is configured for Windows `nsis` + `portable` and macOS
+`dmg` targets, with macOS signing disabled for test builds. Packaging includes
+`dist/**` only.
 
 ## Package APIs
 
