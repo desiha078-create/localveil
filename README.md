@@ -1,19 +1,43 @@
 # LocalVeil
 
-Local-first sensitive-data gateway core. Text is redacted before it leaves the
-machine, checked by a zero-leak invariant gate, and only then dispatched. The
-response is restored locally from a case-scoped vault, while a tamper-evident
-audit chain records hashes and entity counts only.
+**LocalVeil is an MIT-licensed, local-first sensitive-data redaction gateway for AI and document workflows.** It redacts text, logs, DOCX, XLSX and PDF-extracted text before data leaves the machine, enforces a zero-leak invariant gate, restores model responses locally from an encrypted case vault, and records a tamper-evident audit chain. It is built for development, legal and finance teams that want to use local or remote AI without handing raw sensitive data to a model provider.
 
-Week 2 added three industry policy packs (development, legal, finance) and
-lossless text / Word / Excel parsers. Week 3 adds an encrypted on-disk vault,
-the `veil` CLI and a local-only web workbench. Week 4 adds offline Ed25519
-licensing and tier entitlements, team policy locking, structured compliance
-reports, and a gate-enforced OpenAI-compatible AI bridge. Week 5 adds the
-minimal Electron desktop shell and its standalone esbuild server bundle.
-The hardening pass adds paragraph-level DOCX redaction across split runs,
-read-only PDF text extraction, a fixed official Ed25519 trust anchor, and
-branded desktop icons.
+## Quick start
+
+Requires Node.js 20+ and npm; CI uses Node.js 24.
+
+```bash
+npm ci
+npm run typecheck
+npm run build
+npm test
+
+# CLI
+npm exec --workspace localveil -- veil --help
+# or directly:
+node apps/cli/dist/src/cli.js --help
+
+# Electron desktop workbench
+npm run start --workspace @localveil/desktop
+
+# local web workbench (loopback only)
+npm exec --workspace localveil -- veil serve --port 4173
+```
+
+Release notes and capability history: [CHANGELOG.md](./CHANGELOG.md).
+
+## Security boundary
+
+- Redaction, the zero-leak gate, vault rehydration, audit hashing and license verification run on the local machine. Outbound content is checked before the AI bridge dispatches it; blocked payloads make zero network requests.
+- The AI endpoint is outside the trust boundary. LocalVeil sends only the gated, redacted payload and keeps raw values in the case-scoped local vault.
+- Local state is stored under `.localveil/` (gitignored), including the generated `master.key`, encrypted vaults, audit log and optional license files. Never commit `.localveil/` or any private key.
+- The official Ed25519 license private key is intentionally outside the repository at `%USERPROFILE%\.localveil-issuer\official-private.pem` (or `~/.localveil-issuer/official-private.pem`). Runtime code ships only the public trust anchor.
+- The local web workbench binds to `127.0.0.1`. PDF inputs are text-extraction only; DOCX/XLSX edits preserve the original formats. Audit/compliance exports contain hashes, counts and timestamps, not raw values.
+- Scope: this is a local gateway, not a hardened DLP product; it assumes the local host and Node.js runtime are trusted. A compromised host, malicious local process, or endpoint-side data handling is outside the guarantee.
+
+## License
+
+MIT © 2026 LocalVeil contributors. See [LICENSE](./LICENSE).
 
 ## Workspace
 
